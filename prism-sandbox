@@ -1,0 +1,146 @@
+#!/usr/bin/python3 -I
+"""Prism Launcher wrapper for Arch Linux x86-64.
+
+Default: no network, no audio, no existing worlds, and every game write is
+discarded on exit. Use it as Prism's "Wrapper command".
+"""
+
+import argparse
+import ctypes
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+
+
+def isolate_abstract_sockets():
+    # Sharing the host network also shares abstract Unix sockets, including
+    # the one some compositors open for X11. Landlock ABI 6 blocks connections
+    # to sockets created outside the sandbox without touching file sockets.
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def check(result):
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+
+    check(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
+    attr = (ctypes.c_uint64 * 3)(0, 0, 1)  # LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+    fd = check(libc.syscall(444, ctypes.byref(attr), ctypes.sizeof(attr), 0))
+    try:
+        check(libc.syscall(446, fd, 0))  # landlock_restrict_self
+    finally:
+        os.close(fd)
+
+
+def directory(path):
+    if not path.is_dir() or path.resolve() != path:
+        raise SystemExit(f'Expected a real directory, not a link: {path}')
+    return str(path)
+
+
+def base_sandbox():
+    home = Path.home()
+    cmd = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
+           '--assert-userns-disabled', '--new-session', '--die-with-parent', '--clearenv',
+           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/run/game',
+           '--chmod', '0700', '/run/game', '--dir', str(home)]
+    env = {'HOME': str(home), 'PATH': '/usr/bin', 'LANG': 'C.UTF-8', 'XDG_RUNTIME_DIR': '/run/game'}
+    for key in ('DRI_PRIME', '__NV_PRIME_RENDER_OFFLOAD', '__GLX_VENDOR_LIBRARY_NAME', '__VK_LAYER_NV_optimus'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for key, value in env.items():
+        cmd.extend(['--setenv', key, value])
+    # /sys/module/nvidia is required: without it EGL fails to initialize and
+    # Xwayland falls back to software rendering.
+    for path in ('/usr', '/etc/ld.so.cache', '/etc/passwd', '/etc/group', '/etc/localtime',
+                 '/etc/fonts', '/etc/nsswitch.conf', '/etc/hosts', '/etc/ssl/certs',
+                 '/etc/ca-certificates/extracted', '/sys/devices', '/sys/dev/char',
+                 '/sys/bus/pci', '/sys/class/drm', '/sys/module/nvidia'):
+        if os.path.exists(path):
+            cmd.extend(['--ro-bind', path, path])
+    for name, target in (('bin', 'usr/bin'), ('sbin', 'usr/bin'), ('lib', 'usr/lib'), ('lib64', 'usr/lib')):
+        cmd.extend(['--symlink', target, '/' + name])
+    # Render nodes only. The card nodes can change display modes.
+    for device in [*Path('/dev/dri').glob('renderD*'), Path('/dev/nvidiactl'), Path('/dev/nvidia0'),
+                   Path('/dev/nvidia-modeset'), Path('/dev/nvidia-uvm'), Path('/dev/nvidia-uvm-tools')]:
+        if device.is_char_device():
+            cmd.extend(['--dev-bind', str(device), str(device)])
+    return cmd
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--keep-saves', action='store_true', help='expose and persist this instance\'s saves')
+    parser.add_argument('--online', action='store_true', help='share the host network, including LAN and localhost')
+    parser.add_argument('--audio', action='store_true', help='allow the PulseAudio socket, including recording')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command or not os.environ.get('INST_DIR') or not os.environ.get('INST_MC_DIR'):
+        parser.error('Prism must supply INST_DIR, INST_MC_DIR and the Java command')
+    if not os.environ.get('WAYLAND_DISPLAY') or not os.environ.get('XDG_RUNTIME_DIR'):
+        parser.error('A Wayland session is required for the isolated display')
+
+    prism = Path.home() / '.local/share/PrismLauncher'
+    instance = Path(os.environ['INST_DIR'])
+    game = Path(os.environ['INST_MC_DIR'])
+    java = Path(args.command[0])
+    if instance.parent != prism / 'instances' or game != instance / 'minecraft':
+        parser.error('Expected the standard Prism instance and minecraft directories')
+    if java.parent.parent.parent != prism / 'java' or java.parts[-2:] != ('bin', 'java'):
+        parser.error('Expected a Prism-managed Java runtime')
+    directory(game)
+    saves = game / 'saves'
+    if args.keep_saves or saves.is_symlink():
+        directory(saves)
+    runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+    wayland = runtime / os.environ['WAYLAND_DISPLAY']
+
+    base = base_sandbox()
+    cmd = base + ['--chdir', str(game)]
+    # Prism sends paths over stdin too, so keep their original absolute names.
+    for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
+        if path.parent != instance or path.exists():
+            cmd.extend(['--ro-bind', directory(path), str(path)])
+    # Game writes go to a tmpfs. The saves directory is the only optional exception.
+    cmd.extend(['--overlay-src', str(game), '--tmp-overlay', str(game)])
+    if args.keep_saves:
+        cmd.extend(['--bind', str(saves), str(saves)])
+    else:
+        cmd.extend(['--tmpfs', str(saves)])
+    backups = game / 'backups'
+    if backups.exists() or backups.is_symlink():
+        cmd.extend(['--tmpfs', directory(backups)])
+    if args.audio:
+        cmd.extend(['--ro-bind', str(runtime / 'pulse/native'), '/run/game/pulse/native',
+                    '--setenv', 'PULSE_SERVER', 'unix:/run/game/pulse/native',
+                    '--setenv', 'ALSOFT_DRIVERS', 'pulse'])
+    if args.online:
+        cmd.extend(['--share-net', '--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf'])
+
+    # Only the display server sees the Wayland socket. It runs in its own
+    # sandbox with a private /tmp, so it cannot touch the desktop's X11 sockets.
+    with tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
+        display = base + ['--ro-bind', str(wayland), '/run/game/wayland', '--setenv', 'WAYLAND_DISPLAY', 'wayland',
+                          '--bind', sockets, '/tmp/.X11-unix', '--', '/usr/bin/Xwayland',
+                          '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-fullscreen']
+        with subprocess.Popen(display, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, cwd='/') as server:
+            try:
+                if not select.select([server.stdout], [], [], 10)[0]:
+                    raise SystemExit('Xwayland did not become ready')
+                number = server.stdout.readline().strip().decode('ascii')
+                if not number.isdecimal():
+                    raise SystemExit('Xwayland did not allocate a display')
+                cmd.extend(['--ro-bind', f'{sockets}/X{number}', '/tmp/.X11-unix/X99', '--setenv', 'DISPLAY', ':99'])
+                if args.online:
+                    isolate_abstract_sockets()
+                return subprocess.call(cmd + ['--'] + args.command, cwd='/')
+            finally:
+                server.terminate()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
