@@ -17,6 +17,16 @@ The game runs in an empty root with only the files it needs:
 - Landlock blocks connections to abstract Unix sockets outside the sandbox. This matters with `--online` because a shared network namespace also shares abstract sockets.
 - The game gets its own Xwayland server. Only that server sees the Wayland socket, so the game cannot use compositor protocols such as screen capture. Xwayland runs in its own sandbox with a private `/tmp` and cannot touch the desktop's X11 sockets.
 
+## Circuit breaker
+
+These work without the test mod:
+
+- **Self-check before every launch.** The wrapper first starts the exact game sandbox with a small Python check in place of Java. If your home folder, another instance, `/run/user`, an input device, a writable Java or library folder, a leaked environment variable, a shared namespace, network without `--online`, or audio without `--audio` is visible, or if saves, backups, `/tmp` or game writes are not disposable, Java never starts. Prism shows the list of problems. This catches a sandbox that comes up weaker than expected, for example after a Bubblewrap or kernel update or a change to the wrapper.
+- **Kill on forbidden system calls.** The game runs under a seccomp filter. The kernel kills the whole game at once if it calls `ptrace`, `mount` or the newer mount calls, `pivot_root`, `bpf`, `userfaultfd`, `open_by_handle_at`, `pidfd_getfd`, kernel module or `kexec` loading, `reboot`, swap or port I/O calls, or any 32-bit or x32 system call. A game has no reason to make these. Prism then shows `SANDBOX CIRCUIT BREAKER`. Do not run that pack again until you know which mod did it.
+- **Refused, not killed.** `perf_event_open`, `io_uring`, the kernel keyring and `process_vm_readv`/`writev` fail with "permission denied". Libraries probe these and fall back, for example spark's profiler in ATM10, and Docker blocks the same calls. `/spark profiler` should still work in its slower timer mode. [INFERENCE: not tested in game.]
+
+The breaker cannot see a mod trying to read a file outside the sandbox: such files don't exist inside it, so the read simply fails like any missing file. With the test mod installed, any 🚨 result also stops the game at once.
+
 ## What it does not protect
 
 - **The Minecraft session token.** Prism passes it to Java, so a mod can read it. With `--online` a mod can also send it out. This is accepted, not fixed.
@@ -80,7 +90,9 @@ mod as safe. A mod shares the game JVM and could falsify its console output.
    ```
 
    This opens temporary Xwayland windows, not Minecraft. All eight flag
-   combinations run in fresh fake Prism trees. The probe checks PID isolation,
+   combinations run in fresh fake Prism trees, each behind the wrapper's
+   self-check. A copy of the wrapper that leaks the environment must refuse to
+   start Java, and a probe that calls `ptrace` must be killed. The probe checks PID isolation,
    host display and service visibility, test sockets, audio and OpenGL. It asks
    whether the fresh X server has `CLIPBOARD` or `PRIMARY` owners without
    reading or replacing clipboard data. Empty selections cannot prove that
@@ -150,9 +162,9 @@ wrapper label, not proof of isolation.
 
 - ✅ Expected for this mode. This includes access you explicitly granted.
 - ⚠️ Inconclusive. Check setup, the wrapper label and the reported error.
-- 🚨 **POSSIBLE SANDBOX ESCAPE**. Stop the game and check the wrapper before
-  running untrusted mods. The mod prints the unexpected result to stderr
-  immediately and repeats the warning with a count at the end. This can also
+- 🚨 **POSSIBLE SANDBOX ESCAPE**. Check the wrapper before running untrusted
+  mods. The mod prints the unexpected result to stderr immediately, repeats the
+  warning with a count after the last check, then stops the game. This can also
   mean the wrapper was missing or misconfigured, not a proven escape.
 
 The four marker checks look for a regular file named `.prism-check-canary`
@@ -222,5 +234,5 @@ updates don't publish releases.
 
 ## Not yet tested
 
-- A full ATM10 launch through Prism with the wrapper.
+- A full ATM10 launch through Prism with the wrapper, including under the seccomp filter.
 - Window placement. The game now runs in a fullscreen Xwayland window, so Hyprland's `Minecraft.*` window rule no longer matches it.
