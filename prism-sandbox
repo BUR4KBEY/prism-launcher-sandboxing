@@ -7,12 +7,146 @@ discarded on exit. Use it as Prism's "Wrapper command".
 
 import argparse
 import ctypes
+import errno
 import os
 from pathlib import Path
 import select
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+
+# x86-64 syscall numbers. A game never makes these calls, so the kernel kills it
+# on the first one: they debug other processes, change mounts, load kernel code
+# or reach the kernel's most exploited interfaces.
+KILL = {'ptrace': 101, 'pivot_root': 155, 'mount': 165, 'umount2': 166, 'swapon': 167, 'swapoff': 168,
+        'reboot': 169, 'iopl': 172, 'ioperm': 173, 'init_module': 175, 'delete_module': 176,
+        'kexec_load': 246, 'open_by_handle_at': 304, 'finit_module': 313, 'kexec_file_load': 320,
+        'bpf': 321, 'userfaultfd': 323, 'open_tree': 428, 'move_mount': 429, 'fsopen': 430,
+        'fsconfig': 431, 'fsmount': 432, 'fspick': 433, 'pidfd_getfd': 438, 'mount_setattr': 442,
+        'open_tree_attr': 467}
+# Libraries probe these and fall back when refused, so they fail with EPERM
+# instead. spark's profiler uses perf_event_open; Docker refuses the same calls.
+DENY = {'add_key': 248, 'request_key': 249, 'keyctl': 250, 'perf_event_open': 298,
+        'process_vm_readv': 310, 'process_vm_writev': 311, 'io_uring_setup': 425,
+        'io_uring_enter': 426, 'io_uring_register': 427}
+
+
+def seccomp_program():
+    # Classic BPF in the format bwrap --seccomp reads. 32-bit and x32 calls use
+    # other numbers and would skip the lists, so they are killed too.
+    def op(code, k, jt=0, jf=0):
+        return struct.pack('=HBBI', code, jt, jf, k)
+
+    load, jeq, jge, ret = 0x20, 0x15, 0x35, 0x06
+    kill, deny = 0x80000000, 0x50000 | errno.EPERM  # SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_ERRNO
+    program = [op(load, 4), op(jeq, 0xC000003E, 1), op(ret, kill),  # AUDIT_ARCH_X86_64
+               op(load, 0), op(jge, 0x40000000, 0, 1), op(ret, kill)]
+    for action, calls in ((kill, KILL), (deny, DENY)):
+        for number in calls.values():
+            program += [op(jeq, number, 0, 1), op(ret, action)]
+    return b''.join(program + [op(ret, 0x7FFF0000)])  # SECCOMP_RET_ALLOW
+
+
+def run_sandboxed(cmd, **kwargs):
+    # bwrap reads the filter from a file descriptor and applies it just before exec.
+    read, write = os.pipe()
+    with os.fdopen(write, 'wb') as stream:
+        stream.write(seccomp_program())
+    try:
+        return subprocess.run([cmd[0], '--seccomp', str(read), *cmd[1:]], pass_fds=(read,), cwd='/', **kwargs)
+    finally:
+        os.close(read)
+
+
+# Runs in the exact game sandbox before Java. Any failure stops the launch.
+SELF_CHECK = r'''
+import ctypes, os, signal, socket, sys
+from pathlib import Path
+
+online, audio, keep = (flag == '1' for flag in sys.argv[1:4])
+java, host_ns = Path(sys.argv[4]), dict(arg.split('=', 1) for arg in sys.argv[5:])
+kill_call, deny_call = 101, 298  # ptrace, perf_event_open
+game, home = Path.cwd(), Path.home()
+instance, prism = game.parent, home / '.local/share/PrismLauncher'
+failures = []
+
+def expect(ok, problem):
+    if not ok:
+        failures.append(problem)
+
+def only(folder, names):
+    extra = sorted(set(os.listdir(folder)) - set(names))
+    expect(not extra, f'{folder} shows {extra}')
+
+only('/', {'usr', 'etc', 'sys', 'proc', 'dev', 'tmp', 'run', 'bin', 'sbin', 'lib', 'lib64', home.parts[1]})
+only('/run', {'game'})
+only('/run/game', {'pulse'} if audio else ())
+only('/tmp/.X11-unix', {'X99'})
+for folder, names in ((home, {'.local'}), (home / '.local', {'share'}), (home / '.local/share', {'PrismLauncher'}),
+                      (prism, {'java', 'libraries', 'assets', 'instances'}), (prism / 'java', {java.name}),
+                      (prism / 'instances', {instance.name}), (instance, {'minecraft', 'natives', 'libraries'})):
+    only(folder, names)
+for path in ('/dev/input', '/dev/uinput', '/dev/snd', '/dev/video0', '/dev/disk'):
+    expect(not os.path.lexists(path), f'{path} is visible')
+for path in (java, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries', Path('/usr')):
+    expect(not path.exists() or os.statvfs(path).f_flag & os.ST_RDONLY, f'{path} is writable')
+
+mounts = {}
+for line in open('/proc/self/mountinfo'):
+    fields, _, source = line.partition(' - ')
+    point = fields.split()[4]
+    for escaped, char in (('\\040', ' '), ('\\011', '\t'), ('\\012', '\n'), ('\\134', '\\')):
+        point = point.replace(escaped, char)
+    mounts[point] = source.split()[0]
+expect(mounts.get(str(game)) == 'overlay', 'game writes are not discarded')
+expect((mounts.get(str(game / 'saves')) == 'tmpfs') != keep, 'saves are not in the expected mode')
+expect(not (game / 'backups').exists() or mounts.get(str(game / 'backups')) == 'tmpfs', 'backups are visible')
+expect(mounts.get('/tmp') == 'tmpfs', '/tmp is not private')
+
+allowed = {'HOME', 'PATH', 'PWD', 'LANG', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'DISPLAY', 'PRISM_SANDBOX_MODE', 'DRI_PRIME',
+           '__NV_PRIME_RENDER_OFFLOAD', '__GLX_VENDOR_LIBRARY_NAME', '__VK_LAYER_NV_optimus'}
+if audio:
+    allowed |= {'PULSE_SERVER', 'ALSOFT_DRIVERS'}
+expect(set(os.environ) <= allowed, f'unexpected environment variables {sorted(set(os.environ) - allowed)}')
+expect(os.environ.get('DISPLAY') == ':99', 'DISPLAY is not the private X server')
+expect(Path('/run/game/pulse/native').is_socket() == audio, 'audio socket does not match --audio')
+if not online:
+    expect({name for _, name in socket.if_nameindex()} == {'lo'}, 'a network interface is visible')
+for name, value in host_ns.items():
+    expect(os.readlink(f'/proc/self/ns/{name}') != value, f'{name} namespace is shared with the host')
+
+status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
+expect(status['NoNewPrivs'].strip() == '1', 'no_new_privs is off')
+expect(status['Seccomp'].strip() == '2', 'the system call filter is off')
+expect(int(status['CapEff'], 16) == int(status['CapPrm'], 16) == 0, 'the game has capabilities')
+libc = ctypes.CDLL(None, use_errno=True)
+expect(libc.unshare(0x10000000) == -1, 'the game can create user namespaces')  # CLONE_NEWUSER
+expect(libc.syscall(deny_call, None, 0, -1, -1, 0) == -1 and ctypes.get_errno() == 1, 'perf_event_open is allowed')
+child = os.fork()
+if not child:
+    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: no core dump for the expected kill
+    libc.syscall(kill_call, 0, 0, 0, 0)  # PTRACE_TRACEME, harmless if it ran
+    os._exit(0)
+_, result = os.waitpid(child, 0)
+expect(os.WIFSIGNALED(result) and os.WTERMSIG(result) == signal.SIGSYS, 'ptrace does not stop the game')
+
+for problem in failures:
+    print('  -', problem, file=sys.stderr)
+sys.exit(1 if failures else 0)
+'''
+
+
+def self_check(cmd, java_home, args):
+    namespaces = ['user', 'mnt', 'pid', 'ipc', 'uts', 'cgroup'] + ([] if args.online else ['net'])
+    check = cmd + ['--', sys.executable, '-I', '-c', SELF_CHECK,
+                   *('1' if flag else '0' for flag in (args.online, args.audio, args.keep_saves)), str(java_home),
+                   *(f'{name}={os.readlink(f"/proc/self/ns/{name}")}' for name in namespaces)]
+    result = run_sandboxed(check, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise SystemExit('🚨 Sandbox self-check failed, the game was not started:\n'
+                         + (result.stderr.rstrip() or f'exit {result.returncode}'))
 
 
 def isolate_abstract_sockets():
@@ -139,7 +273,12 @@ def main():
                 cmd.extend(['--ro-bind', f'{sockets}/X{number}', '/tmp/.X11-unix/X99', '--setenv', 'DISPLAY', ':99'])
                 if args.online:
                     isolate_abstract_sockets()
-                return subprocess.call(cmd + ['--'] + args.command, cwd='/')
+                self_check(cmd, java.parent.parent, args)
+                code = run_sandboxed(cmd + ['--'] + args.command).returncode
+                if code == 128 + signal.SIGSYS:
+                    print('🚨 SANDBOX CIRCUIT BREAKER: the game made a forbidden system call and was killed. '
+                          'Do not run this pack again until you know which mod did it.', file=sys.stderr)
+                return code
             finally:
                 server.terminate()
 

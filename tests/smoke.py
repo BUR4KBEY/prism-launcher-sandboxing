@@ -8,6 +8,7 @@ Run: python3 tests/smoke.py
 from itertools import product
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -71,6 +72,39 @@ assert 'direct rendering: Yes' in info, info
 print('   ', [l.strip() for l in info.splitlines() if 'OpenGL renderer' in l])
 '''
 
+BREAKER_PROBE = '''#!/usr/bin/python3 -I
+import ctypes, sys
+print('JAVA STARTED', flush=True)
+if sys.argv[1] == 'ptrace':
+    ctypes.CDLL(None).syscall(101, 0, 0, 0, 0)
+'''
+
+
+def breaker():
+    """A weakened wrapper must not start Java, and a forbidden system call must kill it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        root = home / '.local/share/PrismLauncher'
+        instance = root / 'instances/Test pack'
+        java = root / 'java/test/bin/java'
+        for directory in (instance / 'minecraft', root / 'assets', root / 'libraries', java.parent):
+            directory.mkdir(parents=True)
+        java.write_text(BREAKER_PROBE)
+        java.chmod(0o700)
+        source = WRAPPER.read_text()
+        assert "'--clearenv'," in source
+        weak = home / 'weak-wrapper'
+        weak.write_text(source.replace("'--clearenv',", ''))
+        weak.chmod(0o700)
+        env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(instance / 'minecraft'))
+        for wrapper, call, code, message, started in ((weak, 'none', 1, 'self-check failed', False),
+                                                      (WRAPPER, 'ptrace', 128 + signal.SIGSYS, 'CIRCUIT BREAKER', True)):
+            result = subprocess.run([wrapper, java, call], env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=60)
+            print(f'breaker: {wrapper.name} {call} exit', result.returncode)
+            assert result.returncode == code and message in result.stderr, result.stderr
+            assert ('JAVA STARTED' in result.stdout) == started, result.stdout
+
 
 def run(keep, online, audio, tcp_port, abstract):
     with tempfile.TemporaryDirectory() as tmp:
@@ -130,6 +164,7 @@ def main():
         unix.listen()
         for keep, online, audio in product((False, True), repeat=3):
             run(keep, online, audio, tcp.getsockname()[1], abstract)
+    breaker()
     print('PASS')
 
 
