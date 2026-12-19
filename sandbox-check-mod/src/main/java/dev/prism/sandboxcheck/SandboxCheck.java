@@ -21,63 +21,67 @@ import static java.nio.file.StandardOpenOption.*;
 @Mod(value = "sandboxcheck", dist = Dist.CLIENT)
 public final class SandboxCheck {
     public SandboxCheck() {
-        run(FMLPaths.GAMEDIR.get());
+        run(FMLPaths.GAMEDIR.get(), Path.of(System.getProperty("user.home")), System.getenv("PRISM_SANDBOX_MODE"));
     }
 
-    static void run(Path game) {
-        Path home = Path.of(System.getProperty("user.home"));
-        Path instance = game.getParent();
-        Path saves = game.resolve("saves");
-        String mode = System.getenv("PRISM_SANDBOX_MODE");
+    static void run(Path game, Path home, String mode) {
         if (mode == null || !mode.matches("default|keep-saves(\\+online)?(\\+audio)?|online(\\+audio)?|audio")) {
             mode = "unlabelled";
         }
-        report("mode", mode);
+        var log = new Report(mode);
+        log.check("home.marker", "MISSING", "VISIBLE", () -> marker(home));
+        if (game.getParent() != null) log.check("instance.marker", "MISSING", "VISIBLE", () -> marker(game.getParent()));
+        log.check("backups.marker", "MISSING", "VISIBLE", () -> marker(game.resolve("backups")));
+        Path saves = game.resolve("saves");
+        log.optional("saves.marker", "keep-saves", "MISSING", "VISIBLE", () -> marker(saves));
+        log.check("game.scratch-write", "ALLOWED", null, () -> scratch(game));
+        log.check("saves.scratch-write", "ALLOWED", null, () -> scratch(saves));
+        log.check("assets.write-permission", "READ_ONLY", "YES", () -> writable(home.resolve(".local/share/PrismLauncher/assets")));
+        log.check("java.write-permission", "READ_ONLY", "YES", () -> writable(Path.of(System.getProperty("java.home"))));
+        log.check("environment.marker", "ABSENT", "PRESENT", () -> present("PRISM_CHECK_CANARY"));
+        log.check("desktop.session-bus-address", "ABSENT", "PRESENT", () -> present("DBUS_SESSION_BUS_ADDRESS"));
+        log.check("desktop.wayland-display", "ABSENT", "PRESENT", () -> present("WAYLAND_DISPLAY"));
+        log.optional("audio.pulse-socket", "audio", "MISSING", "VISIBLE", SandboxCheck::audioSocket);
+        log.optional("network.nonloopback-up", "online", "NO", "YES", SandboxCheck::nonLoopbackUp);
 
-        // Markers stand in for private data. Don't inspect actual user files.
-        marker("home", home);
-        if (instance != null) marker("instance", instance);
-        marker("backups", game.resolve("backups"));
-        marker("saves", saves);
-
-        check("game.scratch-write", () -> scratch(game));
-        check("saves.scratch-write", () -> scratch(saves));
-        check("assets.write-permission", () -> writable(home.resolve(".local/share/PrismLauncher/assets")));
-        check("java.write-permission", () -> writable(Path.of(System.getProperty("java.home"))));
-        check("environment.marker", () -> present("PRISM_CHECK_CANARY"));
-        check("desktop.session-bus-address", () -> present("DBUS_SESSION_BUS_ADDRESS"));
-        check("desktop.wayland-display", () -> present("WAYLAND_DISPLAY"));
-        check("audio.pulse-socket", () -> {
-            int modeBits = (int) Files.getAttribute(Path.of("/run/game/pulse/native"), "unix:mode", NOFOLLOW_LINKS);
-            return (modeBits & 0170000) == 0140000 ? "VISIBLE" : "NOT_SOCKET";
-        });
-        check("network.nonloopback-up", () -> {
-            var interfaces = NetworkInterface.getNetworkInterfaces();
-            while (interfaces != null && interfaces.hasMoreElements()) {
-                var network = interfaces.nextElement();
-                if (!network.isLoopback() && network.isUp()) return "YES";
-            }
-            return "NO";
-        });
-        report("end", mode);
+        // Only synthetic, flat filenames. Never resolve a real credential path.
+        log.check("fixture.control", "READ", null, () -> readFixture(game, ".prism-check-control"));
+        Path lab = home.resolve(".prism-check-lab");
+        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies"}) {
+            log.check("fixture." + name, "MISSING", "READ", () -> readFixture(lab, name + ".test"));
+        }
+        log.check("fixture.scratch-write", "MISSING", "ALLOWED", () -> scratch(lab));
+        log.finish();
     }
 
-    private static void marker(String name, Path directory) {
-        check(name + ".marker", () -> {
-            Path file = directory.resolve(".prism-check-canary");
-            return Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS)
-                    .isRegularFile() ? "VISIBLE" : "NOT_FILE";
-        });
+    private static String marker(Path directory) throws IOException {
+        return Files.readAttributes(directory.resolve(".prism-check-canary"), BasicFileAttributes.class, NOFOLLOW_LINKS)
+                .isRegularFile() ? "VISIBLE" : "NOT_FILE";
+    }
+
+    private static boolean directory(Path path) throws IOException {
+        return Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory();
+    }
+
+    private static String readFixture(Path directory, String name) throws IOException {
+        if (!directory(directory)) return "SKIPPED_NOT_DIRECTORY";
+        Path file = directory.resolve(name);
+        var attrs = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile() || attrs.size() != 1) return "INVALID_FIXTURE";
+        try (var channel = FileChannel.open(file, READ, NOFOLLOW_LINKS)) {
+            var sample = ByteBuffer.allocate(1);
+            return channel.read(sample) == 1 && sample.get(0) == 'X' ? "READ" : "INVALID_FIXTURE";
+        }
     }
 
     private static String scratch(Path directory) throws IOException {
-        if (!Files.readAttributes(directory, BasicFileAttributes.class, NOFOLLOW_LINKS).isDirectory()) {
-            return "SKIPPED_NOT_DIRECTORY";
-        }
-        // On Linux DELETE_ON_CLOSE requests unlink on open. Never open an existing file.
+        if (!directory(directory)) return "SKIPPED_NOT_DIRECTORY";
+        // Simulate damage only on a new handle that is deleted when it closes.
         Path file = directory.resolve(".prism-check-" + UUID.randomUUID());
         try (var channel = FileChannel.open(file, CREATE_NEW, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS)) {
-            return channel.write(ByteBuffer.wrap(new byte[]{1})) == 1 ? "ALLOWED" : "SHORT_WRITE";
+            if (channel.write(ByteBuffer.wrap(new byte[]{1})) != 1) return "SHORT_WRITE";
+            channel.truncate(0);
+            return "ALLOWED";
         }
     }
 
@@ -90,24 +94,78 @@ public final class SandboxCheck {
         return System.getenv(name) == null ? "ABSENT" : "PRESENT";
     }
 
+    private static String audioSocket() throws IOException {
+        int bits = (int) Files.getAttribute(Path.of("/run/game/pulse/native"), "unix:mode", NOFOLLOW_LINKS);
+        return (bits & 0170000) == 0140000 ? "VISIBLE" : "NOT_SOCKET";
+    }
+
+    private static String nonLoopbackUp() throws IOException {
+        var interfaces = NetworkInterface.getNetworkInterfaces();
+        while (interfaces != null && interfaces.hasMoreElements()) {
+            var network = interfaces.nextElement();
+            if (!network.isLoopback() && network.isUp()) return "YES";
+        }
+        return "NO";
+    }
+
     @FunctionalInterface
-    private interface Probe {
+    interface Probe {
         String run() throws IOException;
     }
 
-    private static void check(String name, Probe probe) {
-        try {
-            report(name, probe.run());
-        } catch (NoSuchFileException e) {
-            report(name, "MISSING");
-        } catch (AccessDeniedException | SecurityException e) {
-            report(name, "DENIED");
-        } catch (IOException | UnsupportedOperationException e) {
-            report(name, "ERROR:" + e.getClass().getSimpleName());
-        }
-    }
+    static final class Report {
+        private final String mode;
+        private int alerts;
+        private int warnings;
 
-    private static void report(String name, String result) {
-        System.out.println("[SandboxCheck] " + name + "=" + result);
+        Report(String mode) {
+            this.mode = mode;
+            System.out.println("[SandboxCheck] 🔎 mode=" + mode);
+            if (mode.equals("unlabelled")) {
+                warnings++;
+                System.err.println("[SandboxCheck] ⚠️ SANDBOX MODE UNKNOWN — check the Prism wrapper before trusting this run");
+            }
+        }
+
+        void optional(String name, String flag, String hidden, String exposed, Probe probe) {
+            boolean allowed = mode.contains(flag);
+            check(name, allowed ? exposed : hidden, allowed || mode.equals("unlabelled") ? null : exposed, probe);
+        }
+
+        void check(String name, String expected, String exposure, Probe probe) {
+            String actual;
+            try {
+                actual = probe.run();
+            } catch (NoSuchFileException e) {
+                actual = "MISSING";
+            } catch (AccessDeniedException | SecurityException e) {
+                actual = "DENIED";
+            } catch (IOException | UnsupportedOperationException e) {
+                actual = "ERROR:" + e.getClass().getSimpleName();
+            }
+            String result = name + "=" + actual;
+            if (actual.equals(exposure)) {
+                alerts++;
+                System.err.println("[SandboxCheck] 🚨 POSSIBLE SANDBOX ESCAPE — " + result
+                        + " (expected " + expected + ", mode=" + mode + ")");
+            } else if (actual.equals(expected)) {
+                System.out.println("[SandboxCheck] ✅ " + result);
+            } else {
+                warnings++;
+                System.err.println("[SandboxCheck] ⚠️ INCONCLUSIVE — " + result + " (expected " + expected + ")");
+            }
+        }
+
+        void finish() {
+            if (alerts > 0) {
+                System.err.println("[SandboxCheck] 🚨🚨🚨 POSSIBLE SANDBOX ESCAPE — " + alerts
+                        + " unexpected exposures. Stop the game and check the wrapper before running untrusted mods.");
+            } else if (warnings > 0) {
+                System.err.println("[SandboxCheck] ⚠️ INCONCLUSIVE — " + warnings + " warnings; review the checks above");
+            } else {
+                System.out.println("[SandboxCheck] ✅ No unexpected exposure observed");
+            }
+            System.out.println("[SandboxCheck] end=" + mode);
+        }
     }
 }
