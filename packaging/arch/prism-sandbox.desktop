@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Prism Sandbox
+Comment=Choose what each Prism Launcher instance may reach
+Exec=prism-sandbox-gui
+Icon=security-high
+Terminal=false
+Categories=Game;Settings;
+Keywords=minecraft;prism;sandbox;bubblewrap;
