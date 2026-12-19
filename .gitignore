@@ -9,3 +9,9 @@ devenv.local.yaml
 # Test mod
 .gradle/
 sandbox-check-mod/build/
+
+# Settings app
+prism-sandbox-gui/target/
+
+# Python
+__pycache__/
