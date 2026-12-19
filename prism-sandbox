@@ -100,7 +100,9 @@ def main():
     wayland = runtime / os.environ['WAYLAND_DISPLAY']
 
     base = base_sandbox()
-    cmd = base + ['--chdir', str(game)]
+    mode = '+'.join(name for name, enabled in (
+        ('keep-saves', args.keep_saves), ('online', args.online), ('audio', args.audio)) if enabled)
+    cmd = base + ['--chdir', str(game), '--setenv', 'PRISM_SANDBOX_MODE', mode or 'default']
     # Prism sends paths over stdin too, so keep their original absolute names.
     for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
         if path.parent != instance or path.exists():

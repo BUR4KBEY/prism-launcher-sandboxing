@@ -25,6 +25,8 @@ instance = game.parent
 
 assert sys.stdin.readline() == 'stdin preserved\\n'
 assert 'SECRET_PROBE' not in os.environ and 'DBUS_SESSION_BUS_ADDRESS' not in os.environ
+flags = [name for name, value in zip(('keep-saves', 'online', 'audio'), (keep, online, audio)) if int(value)]
+assert os.environ['PRISM_SANDBOX_MODE'] == ('+'.join(flags) or 'default')
 assert os.environ['DISPLAY'] == ':99' and 'WAYLAND_DISPLAY' not in os.environ
 assert not Path('/run/user').exists() and not Path('/run/game/wayland').exists()
 assert not Path('/tmp/.X11-unix/X' + host_display[1:]).exists() or host_display == ':99'
