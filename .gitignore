@@ -1,0 +1,11 @@
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# Test mod
+.gradle/
+sandbox-check-mod/build/

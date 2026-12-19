@@ -1,0 +1,22 @@
+plugins { id 'java' }
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.neoforged.net/releases' }
+}
+
+configurations.testCompileOnly.extendsFrom(configurations.compileOnly)
+
+dependencies {
+    // NeoForge 21.1.268 supplies these at runtime. No Minecraft classes needed.
+    compileOnly 'net.neoforged.fancymodloader:loader:4.0.45@jar'
+    compileOnly 'net.neoforged:mergetool:2.0.0:api@jar'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
