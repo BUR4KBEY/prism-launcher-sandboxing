@@ -8,6 +8,7 @@ discarded on exit. Use it as Prism's "Wrapper command".
 import argparse
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import select
@@ -206,6 +207,25 @@ def base_sandbox():
     return cmd
 
 
+def instance_options(name):
+    # Written by prism-sandbox-gui. Outside the sandbox, but a typo must not
+    # silently weaken or widen it, so anything unexpected stops the launch.
+    config_home = os.environ.get('XDG_CONFIG_HOME', '')
+    config = (Path(config_home) if os.path.isabs(config_home) else Path.home() / '.config') / 'prism-sandbox/instances.json'
+    try:
+        data = json.loads(config.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'Cannot read sandbox settings {config}: {error}')
+    keys = {'keep_saves', 'online', 'audio'}
+    if not isinstance(data, dict) or not all(
+            isinstance(entry, dict) and set(entry) == keys and all(type(value) is bool for value in entry.values())
+            for entry in data.values()):
+        raise SystemExit(f'Invalid sandbox settings in {config}. Fix it in prism-sandbox-gui or delete it.')
+    return data.get(name, {})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--keep-saves', action='store_true', help='expose and persist this instance\'s saves')
@@ -226,6 +246,9 @@ def main():
         parser.error('Expected the standard Prism instance and minecraft directories')
     if java.parent.parent.parent != prism / 'java' or java.parts[-2:] != ('bin', 'java'):
         parser.error('Expected a Prism-managed Java runtime')
+    # Command-line flags and the settings file can only add access, never remove it.
+    for key, value in instance_options(instance.name).items():
+        setattr(args, key, getattr(args, key) or value)
     directory(game)
     saves = game / 'saves'
     if args.keep_saves or saves.is_symlink():
