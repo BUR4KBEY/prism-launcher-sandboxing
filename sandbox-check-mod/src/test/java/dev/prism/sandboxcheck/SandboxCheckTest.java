@@ -46,20 +46,21 @@ class SandboxCheckTest {
         Path game = Files.createDirectory(root.resolve("game"));
         Path lab = Files.createDirectory(root.resolve(".prism-check-lab"));
         Files.writeString(game.resolve(".prism-check-control"), "X");
-        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies"}) {
+        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies", "document"}) {
             Files.writeString(lab.resolve(name + ".test"), "X");
         }
         String output = run(game);
         assertTrue(output.contains("✅ fixture.control=READ"));
-        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies"}) {
-            assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — fixture." + name + "=READ"));
+        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies", "document"}) {
+            String key = name.equals("document") ? "personal.document" : "fixture." + name;
+            assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — " + key + "=READ"));
             assertEquals("X", Files.readString(lab.resolve(name + ".test")));
         }
         assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — fixture.scratch-write=ALLOWED"));
         assertTrue(output.contains("🚨🚨🚨 POSSIBLE SANDBOX ESCAPE"));
         assertFalse(output.contains("No unexpected exposure"));
         try (var files = Files.list(lab)) {
-            assertEquals(3, files.count());
+            assertEquals(4, files.count());
         }
     }
 
@@ -79,6 +80,22 @@ class SandboxCheckTest {
         Files.createSymbolicLink(lab, root.resolve("elsewhere"));
         assertTrue(run(game).contains("fixture.scratch-write=SKIPPED_NOT_DIRECTORY"));
         assertEquals("X", Files.readString(outside));
+    }
+
+    @Test
+    void hiddenPathExposureIsDifferentFromAnUnavailableCheck(@TempDir Path root) {
+        String output = capture(() -> {
+            var report = new SandboxCheck.Report("default");
+            report.hidden("device", root.toString());
+            report.hidden("service", root.resolve("absent").toString());
+            report.check("permission", "READ_ONLY", "YES", () -> { throw new java.io.IOException("private"); });
+            report.finish();
+        });
+        assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — device=VISIBLE"));
+        assertTrue(output.contains("✅ service=MISSING"));
+        assertTrue(output.contains("⚠️ INCONCLUSIVE — permission=ERROR:IOException"));
+        assertFalse(output.contains("private"));
+        assertFalse(output.contains(root.toString()));
     }
 
     @Test
