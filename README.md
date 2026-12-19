@@ -63,6 +63,30 @@ Per-instance settings can override it. Add flags after the command:
 | `--keep-saves --audio` | Offline, saves persist, with sound |
 | `--keep-saves --online --audio` | Saves persist, network and sound |
 
+### Settings app
+
+Instead of flags, you can choose the options for each instance in a small window. Install
+[Rust](https://rustup.rs/), then build and install it:
+
+![The settings app with three instances](docs/settings-app.png)
+
+```sh
+cargo install --path prism-sandbox-gui
+prism-sandbox-gui
+```
+
+Set the wrapper command once in Prism's global settings, with no flags. The app
+lists your instances and saves your choices to
+`~/.config/prism-sandbox/instances.json` (or `$XDG_CONFIG_HOME/prism-sandbox/`),
+keyed by the instance's folder name. The wrapper reads that file on every
+launch. Changes apply on the next launch, and renaming an instance's folder
+resets it to the default. Flags in a wrapper command and the app's settings
+add up: either can grant access, neither can take it away. If the file has
+anything the wrapper does not expect, the game does not start.
+The app shows the problem and does not change the file until you fix or delete it:
+
+![The settings app refusing to edit a broken settings file](docs/settings-app-invalid.png)
+
 ## Test
 
 ### On your Arch desktop
