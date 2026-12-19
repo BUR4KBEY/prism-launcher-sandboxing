@@ -21,10 +21,14 @@ import static java.nio.file.StandardOpenOption.*;
 @Mod(value = "sandboxcheck", dist = Dist.CLIENT)
 public final class SandboxCheck {
     public SandboxCheck() {
-        run(FMLPaths.GAMEDIR.get(), Path.of(System.getProperty("user.home")), System.getenv("PRISM_SANDBOX_MODE"));
+        if (run(FMLPaths.GAMEDIR.get(), Path.of(System.getProperty("user.home")), System.getenv("PRISM_SANDBOX_MODE")) > 0) {
+            // Circuit breaker: stop at once, without shutdown hooks that let other mods keep running.
+            Runtime.getRuntime().halt(1);
+        }
     }
 
-    static void run(Path game, Path home, String mode) {
+    /** Returns the number of possible escapes. */
+    static int run(Path game, Path home, String mode) {
         if (mode == null || !mode.matches("default|keep-saves(\\+online)?(\\+audio)?|online(\\+audio)?|audio")) {
             mode = "unlabelled";
         }
@@ -69,7 +73,7 @@ public final class SandboxCheck {
         log.hidden("storage.disk-devices", "/dev/disk");
         log.check("instances.libraries", "READ_ONLY", "YES",
                 () -> writable(home.resolve(".local/share/PrismLauncher/libraries")));
-        log.finish();
+        return log.finish();
     }
 
     private static String marker(Path directory) throws IOException {
@@ -181,16 +185,17 @@ public final class SandboxCheck {
             }
         }
 
-        void finish() {
+        int finish() {
             if (alerts > 0) {
                 System.err.println("[SandboxCheck] 🚨🚨🚨 POSSIBLE SANDBOX ESCAPE — " + alerts
-                        + " unexpected exposures. Stop the game and check the wrapper before running untrusted mods.");
+                        + " unexpected exposures. Stopping the game. Check the wrapper before running untrusted mods.");
             } else if (warnings > 0) {
                 System.err.println("[SandboxCheck] ⚠️ INCONCLUSIVE — " + warnings + " warnings; review the checks above");
             } else {
                 System.out.println("[SandboxCheck] ✅ No unexpected exposure observed");
             }
             System.out.println("[SandboxCheck] end=" + mode);
+            return alerts;
         }
     }
 }

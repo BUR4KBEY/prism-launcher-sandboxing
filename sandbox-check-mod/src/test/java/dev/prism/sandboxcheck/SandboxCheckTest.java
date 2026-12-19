@@ -46,12 +46,12 @@ class SandboxCheckTest {
         Path game = Files.createDirectory(root.resolve("game"));
         Path lab = Files.createDirectory(root.resolve(".prism-check-lab"));
         Files.writeString(game.resolve(".prism-check-control"), "X");
-        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies", "document"}) {
+        for (String name : new String[] { "ssh-key", "private-key", "browser-cookies", "document" }) {
             Files.writeString(lab.resolve(name + ".test"), "X");
         }
         String output = run(game);
         assertTrue(output.contains("✅ fixture.control=READ"));
-        for (String name : new String[]{"ssh-key", "private-key", "browser-cookies", "document"}) {
+        for (String name : new String[] { "ssh-key", "private-key", "browser-cookies", "document" }) {
             String key = name.equals("document") ? "personal.document" : "fixture." + name;
             assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — " + key + "=READ"));
             assertEquals("X", Files.readString(lab.resolve(name + ".test")));
@@ -59,6 +59,10 @@ class SandboxCheckTest {
         assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — fixture.scratch-write=ALLOWED"));
         assertTrue(output.contains("🚨🚨🚨 POSSIBLE SANDBOX ESCAPE"));
         assertFalse(output.contains("No unexpected exposure"));
+        int[] alerts = { 0 };
+        capture(() -> alerts[0] = SandboxCheck.run(game, root, "default"));
+        // Five lab exposures, plus any host devices this machine really exposes.
+        assertTrue(alerts[0] >= 5, "each exposure counts toward stopping the game");
         try (var files = Files.list(lab)) {
             assertEquals(4, files.count());
         }
@@ -88,7 +92,9 @@ class SandboxCheckTest {
             var report = new SandboxCheck.Report("default");
             report.hidden("device", root.toString());
             report.hidden("service", root.resolve("absent").toString());
-            report.check("permission", "READ_ONLY", "YES", () -> { throw new java.io.IOException("private"); });
+            report.check("permission", "READ_ONLY", "YES", () -> {
+                throw new java.io.IOException("private");
+            });
             report.finish();
         });
         assertTrue(output.contains("🚨 POSSIBLE SANDBOX ESCAPE — device=VISIBLE"));
