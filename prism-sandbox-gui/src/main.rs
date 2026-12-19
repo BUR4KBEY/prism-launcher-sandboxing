@@ -851,6 +851,11 @@ fn main() -> iced::Result {
         .window(window::Settings {
             size: Size::new(1180.0, 800.0),
             min_size: Some(Size::new(1060.0, 720.0)),
+            // Matches prism-sandbox.desktop, so the desktop shows its name and icon.
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "prism-sandbox".into(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .theme(|_: &App| theme::theme())

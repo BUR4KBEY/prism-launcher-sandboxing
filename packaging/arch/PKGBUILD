@@ -1,0 +1,34 @@
+# Builds the checkout this file lives in: the repository is private, so there
+# is no source tarball to download. Run `makepkg -si` from this directory.
+pkgname=prism-sandbox
+pkgver=0.1.0 # keep in step with prism-sandbox-gui/Cargo.toml
+pkgrel=1
+pkgdesc='Bubblewrap sandbox for Prism Launcher, with a settings app'
+arch=('x86_64')
+url='https://github.com/BUR4KBEY/prism-launcher-sandboxing'
+license=('OFL-1.1' 'ISC') # bundled fonts and icons; the project itself has no license yet
+depends=('bubblewrap' 'xorg-xwayland' 'python' 'gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader')
+makedepends=('cargo')
+options=('!debug')
+
+_app() {
+  cd "$startdir/../../prism-sandbox-gui"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+}
+
+build() {
+  _app
+  cargo build --release --locked
+}
+
+check() {
+  _app
+  cargo test --release --locked
+}
+
+package() {
+  _app
+  install -Dm755 "$CARGO_TARGET_DIR/release/prism-sandbox-gui" "$pkgdir/usr/bin/prism-sandbox-gui"
+  install -Dm644 "$startdir/prism-sandbox.desktop" "$pkgdir/usr/share/applications/prism-sandbox.desktop"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" fonts/*-OFL.txt fonts/Lucide-LICENSE.txt
+}
