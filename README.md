@@ -44,14 +44,33 @@ The GPU setup is tested on an NVIDIA RTX 4070 Ti SUPER with the proprietary driv
 
 ## Install
 
-### With the settings app
+### Arch package
 
-Install [Rust](https://rustup.rs/), then build and start the app:
+Every [release](https://github.com/BUR4KBEY/prism-launcher-sandboxing/releases)
+has an Arch package with the settings app. It pulls in `bubblewrap`,
+`xorg-xwayland` and `python` for the wrapper. The repository is private, so
+download it with the GitHub CLI while logged in:
 
 ```sh
-cargo install --path prism-sandbox-gui
-prism-sandbox-gui
+gh release download --repo BUR4KBEY/prism-launcher-sandboxing --pattern 'prism-sandbox-*.pkg.tar.zst'
+sudo pacman -U prism-sandbox-*.pkg.tar.zst
 ```
+
+Or build the package from a clone of this repository:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+Then open **Prism Sandbox** from your app menu, or run `prism-sandbox-gui`.
+To remove it, run `sudo pacman -R prism-sandbox`. The wrapper Apply installed
+in `~/.local/bin` and Prism's wrapper command stay until you remove them.
+
+On another distribution, install [Rust](https://rustup.rs/) and run
+`cargo install --path prism-sandbox-gui` instead.
+
+### With the settings app
 
 Close Prism Launcher and press **Apply to Prism**. That is the whole setup:
 
@@ -284,12 +303,15 @@ allow recording through PulseAudio even if `/dev/snd` is hidden.
 After testing, remove the mod, the control file, the lab and only the markers
 you created.
 
-### Release the mod
+### Release
 
-Push a new Git tag on a commit containing the [release workflow](.github/workflows/release-mod.yml).
-GitHub Actions builds and tests the mod on Java 21, then publishes the tested
-`sandboxcheck.jar` on a GitHub Release for that tag. Branch pushes and tag
-updates don't publish releases.
+Bump `version` in `prism-sandbox-gui/Cargo.toml` and `pkgver` in
+`packaging/arch/PKGBUILD` together, then push a new Git tag. The
+[workflow](.github/workflows/release.yml) builds and tests the mod on Java 21,
+and builds, tests and packages the app with `makepkg` in an Arch container. It
+then publishes `sandboxcheck.jar` and the Arch package on a GitHub Release for
+that tag. Pull requests and pushes to `main` run the same builds without
+publishing; tag updates don't publish either.
 
 ## Not yet tested
 
