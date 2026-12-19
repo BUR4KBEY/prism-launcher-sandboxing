@@ -1,24 +1,17 @@
-name: Build and release
+name: Release
 
-# Pull requests check the mod and the Arch package. Pushes to main refresh the
-# caches, which tag runs can only read from the default branch. A new tag also
-# publishes both on a GitHub Release.
+# Only a new tag builds anything: it builds and tests the mod and the Arch
+# package, then publishes both on a GitHub Release.
 on:
   push:
-    branches: [main]
     tags: ['**']
-  pull_request:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   mod:
-    if: ${{ !github.event.deleted }}
+    if: github.event.created && !github.event.deleted
     runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
@@ -29,7 +22,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      # Caches Gradle; writes the cache from main only.
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.9'
@@ -41,30 +33,22 @@ jobs:
           if-no-files-found: error
 
   app:
-    if: ${{ !github.event.deleted }}
+    if: github.event.created && !github.event.deleted
     # ubuntu-slim cannot run job containers, and makepkg needs Arch.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container: archlinux:base-devel
-    env:
-      CARGO_HOME: /github/home/.cargo
-      CARGO_TARGET_DIR: ${{ github.workspace }}/prism-sandbox-gui/target
     steps:
       - run: pacman -Syu --noconfirm --needed git rust bubblewrap xorg-xwayland python wayland libxkbcommon vulkan-icd-loader
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: prism-sandbox-gui
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build, test and package
         run: |
           useradd -m builder
-          mkdir -p "$CARGO_HOME"
-          chown -R builder "$GITHUB_WORKSPACE" "$CARGO_HOME"
+          chown -R builder "$GITHUB_WORKSPACE"
           cd packaging/arch
-          sudo -u builder --preserve-env=CARGO_HOME,CARGO_TARGET_DIR makepkg --noconfirm
+          sudo -u builder makepkg --noconfirm
       - uses: actions/upload-artifact@v4
         with:
           name: arch-package
@@ -72,7 +56,6 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/') && github.event.created
     needs: [mod, app]
     runs-on: ubuntu-slim
     timeout-minutes: 5
