@@ -51,6 +51,24 @@ public final class SandboxCheck {
             log.check("fixture." + name, "MISSING", "READ", () -> readFixture(lab, name + ".test"));
         }
         log.check("fixture.scratch-write", "MISSING", "ALLOWED", () -> scratch(lab));
+        log.check("personal.document", "MISSING", "READ", () -> readFixture(lab, "document.test"));
+        log.check("persistence.game", "overlay", null, () -> Files.getFileStore(game).type());
+        log.check("desktop.display-label", "EXPECTED", null,
+                () -> ":99".equals(System.getenv("DISPLAY")) ? "EXPECTED" : "OTHER");
+        log.hidden("screen.wayland-socket", "/run/game/wayland");
+        log.hidden("input.devices", "/dev/input");
+        log.hidden("input.virtual-device", "/dev/uinput");
+        log.hidden("camera.video", "/dev/video0");
+        log.hidden("microphone.devices", "/dev/snd");
+        log.hidden("desktop.pipewire", "/run/game/pipewire-0");
+        log.hidden("desktop.session-bus", "/run/game/bus");
+        log.hidden("desktop.host-runtime", "/run/user");
+        log.hidden("storage.mounts", "/mnt");
+        log.hidden("storage.media", "/media");
+        log.hidden("storage.removable", "/run/media");
+        log.hidden("storage.disk-devices", "/dev/disk");
+        log.check("instances.libraries", "READ_ONLY", "YES",
+                () -> writable(home.resolve(".local/share/PrismLauncher/libraries")));
         log.finish();
     }
 
@@ -125,6 +143,13 @@ public final class SandboxCheck {
                 warnings++;
                 System.err.println("[SandboxCheck] ⚠️ SANDBOX MODE UNKNOWN — check the Prism wrapper before trusting this run");
             }
+        }
+
+        void hidden(String name, String path) {
+            check(name, "MISSING", "VISIBLE", () -> {
+                Files.readAttributes(Path.of(path), BasicFileAttributes.class, NOFOLLOW_LINKS);
+                return "VISIBLE";
+            });
         }
 
         void optional(String name, String flag, String hidden, String exposed, Probe probe) {
