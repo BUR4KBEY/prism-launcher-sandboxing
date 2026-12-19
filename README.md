@@ -44,6 +44,62 @@ The GPU setup is tested on an NVIDIA RTX 4070 Ti SUPER with the proprietary driv
 
 ## Install
 
+### With the settings app
+
+Install [Rust](https://rustup.rs/), then build and start the app:
+
+```sh
+cargo install --path prism-sandbox-gui
+prism-sandbox-gui
+```
+
+Close Prism Launcher and press **Apply to Prism**. That is the whole setup:
+
+- It installs the wrapper at `~/.local/bin/prism-sandbox`, replacing an older copy.
+- It sets that path as the wrapper command in Prism's global settings.
+- It sets the same path for each instance that overrides Prism's custom
+  commands. Other instances use the global command and are left alone.
+
+![The settings app with eight instances, one of them not sandboxed](docs/settings-app.png)
+
+Every instance starts sealed: offline, silent, nothing kept. Pick a preset or
+open one thing at a time. The ring next to each instance is its seal. A mint
+arc is sealed, an amber arc that has lifted out of the ring is open, and a
+broken red ring means the instance launches without the sandbox at all. The
+app reads Prism's own files to tell which is which, and warns when an
+instance's wrapper command carries flags or the instance runs its own
+pre-launch command.
+
+Apply shows what it did:
+
+![The result of Apply: what changed and what was already right](docs/settings-app-apply.png)
+
+- Apply changes only the `WrapperCommand` line of `prismlauncher.cfg` and of
+  those `instance.cfg` files. The first time it changes a file, it leaves a
+  copy beside it ending in `.prism-sandbox.bak`.
+- Flags in an old wrapper command, such as `--keep-saves`, move into the app's
+  settings, so nothing that was open closes by surprise.
+- It refuses to run while Prism is open, because Prism rewrites these files
+  when it exits.
+- Applying again is safe. Do it after updating the app, to update the
+  installed wrapper.
+- A wrapper command that ran another tool, such as `mangohud` or
+  `gamemoderun`, is replaced, so that tool no longer runs. The backup has the
+  old line.
+
+Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
+`$XDG_CONFIG_HOME/prism-sandbox/`), keyed by the instance's folder name. The
+wrapper reads that file on every launch. Changes apply on the next launch, and
+renaming an instance's folder resets it to sealed. If the file has anything
+the wrapper does not expect, the game does not start. The app shows the
+problem and does not change the file until you fix it or move it aside:
+
+![The settings app refusing to edit a broken settings file](docs/settings-app-invalid.png)
+
+### By hand
+
+Without the app, install the wrapper yourself:
+
 ```sh
 install -m 755 prism-sandbox ~/.local/bin/prism-sandbox
 ```
@@ -63,29 +119,8 @@ Per-instance settings can override it. Add flags after the command:
 | `--keep-saves --audio` | Offline, saves persist, with sound |
 | `--keep-saves --online --audio` | Saves persist, network and sound |
 
-### Settings app
-
-Instead of flags, you can choose the options for each instance in a small window. Install
-[Rust](https://rustup.rs/), then build and install it:
-
-![The settings app with three instances](docs/settings-app.png)
-
-```sh
-cargo install --path prism-sandbox-gui
-prism-sandbox-gui
-```
-
-Set the wrapper command once in Prism's global settings, with no flags. The app
-lists your instances and saves your choices to
-`~/.config/prism-sandbox/instances.json` (or `$XDG_CONFIG_HOME/prism-sandbox/`),
-keyed by the instance's folder name. The wrapper reads that file on every
-launch. Changes apply on the next launch, and renaming an instance's folder
-resets it to the default. Flags in a wrapper command and the app's settings
-add up: either can grant access, neither can take it away. If the file has
-anything the wrapper does not expect, the game does not start.
-The app shows the problem and does not change the file until you fix or delete it:
-
-![The settings app refusing to edit a broken settings file](docs/settings-app-invalid.png)
+Flags in a wrapper command and the app's settings add up: either can grant
+access, neither can take it away.
 
 ## Test
 
