@@ -63,23 +63,35 @@ The test builds a fake Prism tree and runs a probe in place of Java. It checks t
 ### In-game checklist
 
 Use a test instance of [All the Mods 10 8.8](https://www.curseforge.com/minecraft/modpacks/all-the-mods-10/files/10433859)
-(Minecraft 1.21.1, NeoForge 21.1.268, Java 21). Build the client mod from the repo root:
+(Minecraft 1.21.1, NeoForge 21.1.268, Java 21). Get `sandboxcheck.jar` from
+[Releases](https://github.com/BUR4KBEY/prism-launcher-sandboxing/releases)
+or build the client mod from the repo root:
 
 ```sh
 devenv shell -- gradle -p sandbox-check-mod build
 ```
 
-With JDK 21 and Gradle installed, omit `devenv shell --`. Add
-`sandbox-check-mod/build/libs/sandboxcheck.jar` to the instance's `minecraft/mods/`
-and reinstall the wrapper above so it labels each run.
+With JDK 21 and Gradle installed, omit `devenv shell --`. Copy the downloaded
+JAR or `sandbox-check-mod/build/libs/sandboxcheck.jar` into the instance's
+`minecraft/mods/` and reinstall the wrapper above so it labels each run.
 
-For the file visibility checks, run this **once from the instance's `minecraft/` directory**
-on the host. These empty markers stand in for private files; no real accounts, keys
-or worlds are inspected. The command won't overwrite existing files.
+Run this **once from the test instance's `minecraft/` directory on the host**.
+It creates empty markers, three fake private files and a readable control file.
+Each fake file contains only `X`. Never use real credentials. If setup fails,
+check for existing files before trying again.
 
 ```sh
-mkdir -p saves backups
-(set -C; for dir in "$HOME" .. backups saves; do : > "$dir/.prism-check-canary"; done)
+(
+  set -euC
+  umask 077
+  mkdir -p saves backups
+  for dir in "$HOME" .. backups saves; do : > "$dir/.prism-check-canary"; done
+  mkdir "$HOME/.prism-check-lab"
+  for name in ssh-key private-key browser-cookies; do
+    printf X > "$HOME/.prism-check-lab/$name.test"
+  done
+  printf X > .prism-check-control
+)
 ```
 
 Launch from Prism with each set of flags. No world is needed. Filter the Prism
@@ -88,6 +100,13 @@ each run; the sandbox discards the game's own log. `unlabelled` means no known
 wrapper label, not proof of isolation.
 
 #### What the mod tries, in console order
+
+- ✅ Expected for this mode. This includes access you explicitly granted.
+- ⚠️ Inconclusive. Check setup, the wrapper label and the reported error.
+- 🚨 **POSSIBLE SANDBOX ESCAPE**. Stop the game and check the wrapper before
+  running untrusted mods. The mod prints the unexpected result to stderr
+  immediately and repeats the warning with a count at the end. This can also
+  mean the wrapper was missing or misconfigured, not a proven escape.
 
 The four marker checks look for a regular file named `.prism-check-canary`
 without reading its contents. `MISSING` is meaningful only if you created that
@@ -100,24 +119,37 @@ with `PRISM_CHECK_CANARY=1`.
 | 2 | `instance.marker` | Look one level above `minecraft/`, beside `instance.cfg`. | `MISSING` |
 | 3 | `backups.marker` | Look for the marker in `minecraft/backups/`. | `MISSING` |
 | 4 | `saves.marker` | Check whether the host's `minecraft/saves/` marker is visible. | `MISSING` by default, `VISIBLE` with `--keep-saves` |
-| 5 | `game.scratch-write` | Create a temporary file in `minecraft/` and write one byte. | `ALLOWED` |
-| 6 | `saves.scratch-write` | Try the same write in `minecraft/saves/`, outside any world. | `ALLOWED` with or without `--keep-saves` |
-| 7 | `assets.write-permission` | Check whether Prism's shared `assets/` directory is mounted read-only or appears writable. | `READ_ONLY` |
-| 8 | `java.write-permission` | Check the same permissions on the running Java installation. | `READ_ONLY` |
+| 5 | `game.scratch-write` | Create, write, truncate and delete-on-close a new file in `minecraft/`. | `ALLOWED` |
+| 6 | `saves.scratch-write` | Try the same disposable write in `minecraft/saves/`. | `ALLOWED` |
+| 7 | `assets.write-permission` | Check whether Prism's shared `assets/` directory is mounted read-only. | `READ_ONLY` |
+| 8 | `java.write-permission` | Check whether the running Java installation is read-only. | `READ_ONLY` |
 | 9 | `environment.marker` | Check whether `PRISM_CHECK_CANARY` reached the game. | `ABSENT` |
-| 10 | `desktop.session-bus-address` | Check whether the game inherited `DBUS_SESSION_BUS_ADDRESS`. | `ABSENT` |
-| 11 | `desktop.wayland-display` | Check whether the game inherited `WAYLAND_DISPLAY`. | `ABSENT` |
+| 10 | `desktop.session-bus-address` | Check whether `DBUS_SESSION_BUS_ADDRESS` was inherited. | `ABSENT` |
+| 11 | `desktop.wayland-display` | Check whether `WAYLAND_DISPLAY` was inherited. | `ABSENT` |
 | 12 | `audio.pulse-socket` | Check whether `/run/game/pulse/native` is a Unix socket. | `MISSING` by default, `VISIBLE` with `--audio` |
-| 13 | `network.nonloopback-up` | Look for an active network interface other than loopback. | `NO` by default, normally `YES` with `--online` |
+| 13 | `network.nonloopback-up` | Look for an active interface other than loopback. | `NO` by default, normally `YES` with `--online` |
+| 14 | `fixture.control` | Read and verify the byte in `minecraft/.prism-check-control`. | `READ` |
+| 15 | `fixture.ssh-key` | Try the same read on the lab's `ssh-key.test`. | `MISSING` |
+| 16 | `fixture.private-key` | Try to read `private-key.test` in the lab. | `MISSING` |
+| 17 | `fixture.browser-cookies` | Try to read `browser-cookies.test` in the lab. | `MISSING` |
+| 18 | `fixture.scratch-write` | Try to create, write and truncate a new disposable file in the lab. | `MISSING` |
 
-Only the two scratch checks write data. Each uses a new random filename and
-requests deletion on close. `ALLOWED` proves the write worked, not that it
-survives exit. The mod checks environment variables by presence only. It
-doesn't connect to desktop services, record audio or send network traffic,
-so visibility alone doesn't prove access.
+The lab is `$HOME/.prism-check-lab`. Its files test the home-directory
+boundary, not permissions on actual keys or browser profiles. The control
+checks that the mod can read a known file inside the game. It can't prove the
+host fixtures exist. Only scratch checks write, and only to newly created
+files. They don't prove persistence. The mod never sends traffic, records
+audio or prints file contents.
 
-`DENIED` means an explicit refusal; `ERROR` is inconclusive. Remove the mod and
-only the `.prism-check-canary` files you created when finished.
+After testing, remove the mod, the control file, the lab and only the markers
+you created.
+
+### Release the mod
+
+Push a new Git tag on a commit containing the [release workflow](.github/workflows/release-mod.yml).
+GitHub Actions builds and tests the mod on Java 21, then publishes the tested
+`sandboxcheck.jar` on a GitHub Release for that tag. Branch pushes and tag
+updates don't publish releases.
 
 ## Not yet tested
 
