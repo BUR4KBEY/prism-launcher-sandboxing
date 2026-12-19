@@ -63,6 +63,10 @@ cd packaging/arch
 makepkg -si
 ```
 
+The package installs only the app. The wrapper script is built into the app,
+and **Apply to Prism** writes it to `~/.local/bin/prism-sandbox`, so the
+wrapper always matches the app's version.
+
 Then open **Prism Sandbox** from your app menu, or run `prism-sandbox-gui`.
 To remove it, run `sudo pacman -R prism-sandbox`. The wrapper Apply installed
 in `~/.local/bin` and Prism's wrapper command stay until you remove them.
@@ -310,8 +314,13 @@ Bump `version` in `prism-sandbox-gui/Cargo.toml` and `pkgver` in
 [workflow](.github/workflows/release.yml) builds and tests the mod on Java 21,
 and builds, tests and packages the app with `makepkg` in an Arch container. It
 then publishes `sandboxcheck.jar` and the Arch package on a GitHub Release for
-that tag. Pull requests and pushes to `main` run the same builds without
-publishing; tag updates don't publish either.
+that tag. Nothing else runs on GitHub Actions: pull requests, branch pushes
+and tag updates build nothing.
+
+## License
+
+[MIT](LICENSE). The bundled fonts are under the SIL Open Font License and the
+icons under the ISC license; see `prism-sandbox-gui/fonts/`.
 
 ## Not yet tested
 
