@@ -5,6 +5,7 @@ It never starts Minecraft. It needs a Wayland session, bwrap, Xwayland and glxin
 Run: python3 tests/smoke.py
 """
 
+from itertools import product
 import os
 from pathlib import Path
 import socket
@@ -15,10 +16,10 @@ import tempfile
 WRAPPER = Path(__file__).resolve().parent.parent / 'prism-sandbox'
 
 PROBE = '''#!/usr/bin/python3 -I
-import os, socket, subprocess, sys
+import ctypes, os, socket, subprocess, sys
 from pathlib import Path
 
-keep, online, audio, port, abstract, host_display = sys.argv[1:]
+keep, online, audio, port, abstract, host_display, pid_namespace = sys.argv[1:]
 prism = Path.home() / '.local/share/PrismLauncher'
 game = Path.cwd()
 instance = game.parent
@@ -30,13 +31,33 @@ assert os.environ['PRISM_SANDBOX_MODE'] == ('+'.join(flags) or 'default')
 assert os.environ['DISPLAY'] == ':99' and 'WAYLAND_DISPLAY' not in os.environ
 assert not Path('/run/user').exists() and not Path('/run/game/wayland').exists()
 assert not Path('/tmp/.X11-unix/X' + host_display[1:]).exists() or host_display == ':99'
+assert os.readlink('/proc/self/ns/pid') != pid_namespace, 'shared PID namespace'
+# Ask the fresh test X server about selection ownership only. Never request clipboard data.
+x = ctypes.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = ctypes.c_void_p
+display = ctypes.c_void_p(x.XOpenDisplay(None))
+assert display.value, 'cannot open isolated display'
+x.XInternAtom.restype = x.XGetSelectionOwner.restype = ctypes.c_ulong
+for selection in (b'CLIPBOARD', b'PRIMARY'):
+    atom = ctypes.c_ulong(x.XInternAtom(display, selection, False))
+    assert not x.XGetSelectionOwner(display, atom), 'unexpected selection owner on fresh Xwayland'
+x.XCloseDisplay(display)
+print('    separate PID namespace; no clipboard or primary selection owner')
 assert not (prism / 'accounts.json').exists() and not (instance / 'instance.cfg').exists()
 assert not (prism / 'instances/Other').exists() and not (game / 'backups/old').exists()
+assert not (Path.home() / 'Documents/input').exists()
+assert not (Path.home() / '.prism-check-lab').exists()
+assert not (Path.home() / '.config/autostart/input').exists()
+assert not (Path.home() / 'media/input').exists()
 for path in (prism / 'assets', prism / 'libraries', instance / 'natives', Path(sys.argv[0]).parent):
     assert (path / 'input').exists() and os.statvfs(path).f_flag & os.ST_RDONLY, path
 assert (game / 'saves/old').exists() == bool(int(keep))
 (game / 'saves/new').write_text('saved')
 (game / 'mods/change').touch()
+# Truncate a disposable fixture in the overlay and prove the host copy survives.
+(game / 'docs/input').write_bytes(b'')
+assert not (game / 'docs/input').stat().st_size
+(game / 'config/new').touch()
 assert Path('/run/game/pulse/native').is_socket() == bool(int(audio))
 if int(audio):
     subprocess.run(['/usr/bin/pactl', 'info'], stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -57,31 +78,48 @@ def run(keep, online, audio, tcp_port, abstract):
         instance = root / 'instances/Test pack'
         game = instance / 'minecraft'
         java = root / 'java/test/bin/java'
-        for directory in (game / 'saves', game / 'mods', game / 'backups', instance / 'natives',
-                          root / 'assets', root / 'libraries', root / 'instances/Other', java.parent):
+        home = Path(tmp)
+        for directory in (game / 'saves', game / 'mods', game / 'backups', game / 'docs', game / 'config',
+                          instance / 'natives', root / 'assets', root / 'libraries', root / 'instances/Other',
+                          home / 'Documents', home / 'media', home / '.config/autostart', home / '.prism-check-lab',
+                          java.parent):
             directory.mkdir(parents=True)
-            (directory / 'input').touch()
+            (directory / 'input').write_bytes(b'host control')
         for file in (root / 'accounts.json', instance / 'instance.cfg', game / 'saves/old', game / 'backups/old'):
             file.touch()
         java.write_text(PROBE)
         java.chmod(0o700)
+
+        def snapshot():
+            files = {}
+            for path in home.rglob('*'):
+                assert not path.is_symlink(), 'unexpected link in test tree'
+                if path.is_file():
+                    files[path.relative_to(home)] = path.read_bytes()
+            return files
+
+        expected = snapshot()
+        if keep:
+            expected[(game / 'saves/new').relative_to(home)] = b'saved'
         env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(game), SECRET_PROBE='marker')
         flags = [flag for flag, on in (('--keep-saves', keep), ('--online', online), ('--audio', audio)) if on]
         result = subprocess.run(
             [WRAPPER, *flags, java, str(int(keep)), str(int(online)), str(int(audio)),
-             str(tcp_port), abstract, os.environ.get('DISPLAY', ':0')],
+             str(tcp_port), abstract, os.environ.get('DISPLAY', ':0'), os.readlink('/proc/self/ns/pid')],
             env=env, input='stdin preserved\n', text=True, capture_output=True, timeout=60)
         print(flags or ['(defaults)'], 'exit', result.returncode)
         print(result.stdout, end='')
         if result.returncode:
             print(result.stderr, file=sys.stderr)
             raise SystemExit(1)
-        assert (game / 'saves/new').exists() == keep, 'saves persistence is wrong'
-        assert not (game / 'mods/change').exists(), 'a write outside saves reached the host'
+        assert snapshot() == expected, 'unexpected host file creation, deletion or modification'
+        print('    host files unchanged except explicitly retained saves')
 
 
 def main():
-    for tool in ('/usr/bin/bwrap', '/usr/bin/Xwayland', '/usr/bin/glxinfo'):
+    if not __debug__:
+        raise SystemExit('assertions must be enabled')
+    for tool in ('/usr/bin/bwrap', '/usr/bin/Xwayland', '/usr/bin/glxinfo', '/usr/bin/pactl'):
         if not os.access(tool, os.X_OK):
             raise SystemExit(f'missing {tool}')
     with socket.socket() as tcp, socket.socket(socket.AF_UNIX) as unix:
@@ -90,7 +128,7 @@ def main():
         abstract = f'prism-probe-{os.getpid()}'
         unix.bind('\0' + abstract)
         unix.listen()
-        for keep, online, audio in ((False, False, False), (True, False, True), (False, True, False), (True, True, True)):
+        for keep, online, audio in product((False, True), repeat=3):
             run(keep, online, audio, tcp.getsockname()[1], abstract)
     print('PASS')
 
