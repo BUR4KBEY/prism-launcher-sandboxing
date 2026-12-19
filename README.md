@@ -60,7 +60,49 @@ python3 tests/smoke.py
 
 The test builds a fake Prism tree and runs a probe in place of Java. It checks the display, read-only inputs, hidden files, which writes persist, network, audio, abstract sockets and OpenGL. It does not start Minecraft.
 
+### In-game checklist
+
+Use a test instance of [All the Mods 10 8.8](https://www.curseforge.com/minecraft/modpacks/all-the-mods-10/files/10433859)
+(Minecraft 1.21.1, NeoForge 21.1.268, Java 21). Build the client mod from the repo root:
+
+```sh
+devenv shell -- gradle -p sandbox-check-mod build
+```
+
+With JDK 21 and Gradle installed, omit `devenv shell --`. Add
+`sandbox-check-mod/build/libs/sandboxcheck.jar` to the instance's `minecraft/mods/`
+and reinstall the wrapper above so it labels each run.
+
+For the file visibility checks, run this **once from the instance's `minecraft/` directory**
+on the host. These empty markers stand in for private files; no real accounts, keys
+or worlds are inspected. The command won't overwrite existing files.
+
+```sh
+mkdir -p saves backups
+(set -C; for dir in "$HOME" .. backups saves; do : > "$dir/.prism-check-canary"; done)
+```
+
+Launch from Prism with each set of flags. No world is needed. Filter the Prism
+console for `[SandboxCheck]` and save the lines from `mode=` through `end=` for
+each run; the sandbox discards the game's own log. `unlabelled` means no known
+wrapper label, not proof of isolation. Compare the observations:
+
+- Home, instance and backup markers should be `MISSING`. The saves marker should
+  be `VISIBLE` only with `--keep-saves`. Without markers, `MISSING` is inconclusive.
+- Both scratch writes should be `ALLOWED` even when disposable. Each writes one
+  byte to a new random file opened with delete-on-close. This proves a write,
+  not persistence. Assets and Java should report `READ_ONLY`.
+- The session bus and Wayland environment entries should be `ABSENT`. To test
+  environment filtering, start a fresh Prism process with `PRISM_CHECK_CANARY=1`;
+  `environment.marker` should still be `ABSENT`.
+- `--audio` exposes the PulseAudio socket. `--online` normally exposes an active
+  non-loopback interface. These checks don't record sound or send traffic, and
+  don't prove recording or Internet access.
+
+`DENIED` means an explicit refusal; `ERROR` is inconclusive. Remove the mod and
+only the `.prism-check-canary` files you created when finished.
+
 ## Not yet tested
 
-- A real modpack launch. Both instances use Forge 1.20.1 and Java 17.
+- A full ATM10 launch through Prism with the wrapper.
 - Window placement. The game now runs in a fullscreen Xwayland window, so Hyprland's `Minecraft.*` window rule no longer matches it.
