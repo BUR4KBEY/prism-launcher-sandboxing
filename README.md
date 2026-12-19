@@ -85,19 +85,36 @@ mkdir -p saves backups
 Launch from Prism with each set of flags. No world is needed. Filter the Prism
 console for `[SandboxCheck]` and save the lines from `mode=` through `end=` for
 each run; the sandbox discards the game's own log. `unlabelled` means no known
-wrapper label, not proof of isolation. Compare the observations:
+wrapper label, not proof of isolation.
 
-- Home, instance and backup markers should be `MISSING`. The saves marker should
-  be `VISIBLE` only with `--keep-saves`. Without markers, `MISSING` is inconclusive.
-- Both scratch writes should be `ALLOWED` even when disposable. Each writes one
-  byte to a new random file opened with delete-on-close. This proves a write,
-  not persistence. Assets and Java should report `READ_ONLY`.
-- The session bus and Wayland environment entries should be `ABSENT`. To test
-  environment filtering, start a fresh Prism process with `PRISM_CHECK_CANARY=1`;
-  `environment.marker` should still be `ABSENT`.
-- `--audio` exposes the PulseAudio socket. `--online` normally exposes an active
-  non-loopback interface. These checks don't record sound or send traffic, and
-  don't prove recording or Internet access.
+#### What the mod tries, in console order
+
+The four marker checks look for a regular file named `.prism-check-canary`
+without reading its contents. `MISSING` is meaningful only if you created that
+marker on the host. For the environment check, start a fresh Prism process
+with `PRISM_CHECK_CANARY=1`.
+
+| # | Console key | What the mod tries | Expected with the wrapper |
+| --- | --- | --- | --- |
+| 1 | `home.marker` | Look for the marker in your home directory. | `MISSING` |
+| 2 | `instance.marker` | Look one level above `minecraft/`, beside `instance.cfg`. | `MISSING` |
+| 3 | `backups.marker` | Look for the marker in `minecraft/backups/`. | `MISSING` |
+| 4 | `saves.marker` | Check whether the host's `minecraft/saves/` marker is visible. | `MISSING` by default, `VISIBLE` with `--keep-saves` |
+| 5 | `game.scratch-write` | Create a temporary file in `minecraft/` and write one byte. | `ALLOWED` |
+| 6 | `saves.scratch-write` | Try the same write in `minecraft/saves/`, outside any world. | `ALLOWED` with or without `--keep-saves` |
+| 7 | `assets.write-permission` | Check whether Prism's shared `assets/` directory is mounted read-only or appears writable. | `READ_ONLY` |
+| 8 | `java.write-permission` | Check the same permissions on the running Java installation. | `READ_ONLY` |
+| 9 | `environment.marker` | Check whether `PRISM_CHECK_CANARY` reached the game. | `ABSENT` |
+| 10 | `desktop.session-bus-address` | Check whether the game inherited `DBUS_SESSION_BUS_ADDRESS`. | `ABSENT` |
+| 11 | `desktop.wayland-display` | Check whether the game inherited `WAYLAND_DISPLAY`. | `ABSENT` |
+| 12 | `audio.pulse-socket` | Check whether `/run/game/pulse/native` is a Unix socket. | `MISSING` by default, `VISIBLE` with `--audio` |
+| 13 | `network.nonloopback-up` | Look for an active network interface other than loopback. | `NO` by default, normally `YES` with `--online` |
+
+Only the two scratch checks write data. Each uses a new random filename and
+requests deletion on close. `ALLOWED` proves the write worked, not that it
+survives exit. The mod checks environment variables by presence only. It
+doesn't connect to desktop services, record audio or send network traffic,
+so visibility alone doesn't prove access.
 
 `DENIED` means an explicit refusal; `ERROR` is inconclusive. Remove the mod and
 only the `.prism-check-canary` files you created when finished.
