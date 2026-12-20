@@ -4,7 +4,7 @@ use std::cell::Cell;
 use iced::widget::canvas::{Cache, Frame, Geometry, Program};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, color, mouse};
 
-use crate::theme::{INK, mix};
+use crate::theme::mix;
 
 pub struct Landscape<'a>(pub &'a str);
 
@@ -33,83 +33,41 @@ impl<Message> Program<Message> for Landscape<'_> {
     }
 }
 
+// A little floating island. Coordinates are on a 24 × 24 pixel grid.
 fn paint(frame: &mut Frame, seed: u32) {
-    let [sky, haze, sun, rock] = match seed % 6 {
-        0 => [color!(0x303779), color!(0xff9781), color!(0xffefae), color!(0x674277)],
-        1 => [color!(0x1b456b), color!(0x66dfd2), color!(0xe3ffdb), color!(0x286480)],
-        2 => [color!(0x463476), color!(0xd49aff), color!(0xffd6ee), color!(0x624997)],
-        3 => [color!(0x3b3668), color!(0xffbb6e), color!(0xfff7bc), color!(0xa05260)],
-        4 => [color!(0x273178), color!(0x75bfff), color!(0xe7faff), color!(0x405bb6)],
-        _ => [color!(0x215265), color!(0xefe891), color!(0xfffee0), color!(0x34736b)],
+    let [ground, cliff, foliage] = match seed % 6 {
+        0 => [color!(0x9ad869), color!(0x9c6955), color!(0x48b980)],
+        1 => [color!(0xaee7ff), color!(0x6386ba), color!(0x5badd2)],
+        2 => [color!(0xbe91fa), color!(0x6957a9), color!(0xffabe1)],
+        3 => [color!(0xffcd7d), color!(0xbc6945), color!(0xe6803d)],
+        4 => [color!(0x78d9c7), color!(0x48709c), color!(0x51afac)],
+        _ => [color!(0xfda19c), color!(0x96658b), color!(0xf47399)],
     };
-    let (width, height) = (frame.width(), frame.height());
-    let thumb = width <= height;
-    let unit = if thumb { 2.0 } else { 3.0 };
-    let (w, h) = ((width / unit).ceil() as i32, (height / unit).ceil() as i32);
-    let water = h * 3 / 4;
-    let x_sun = if thumb { w / 2 } else { w * 4 / 5 };
-    let y_sun = h * 2 / 5;
-    let mut rect = |x: i32, y: i32, dx: i32, dy: i32, color: Color| {
-        frame.fill_rectangle(
-            Point::new(x as f32 * unit, y as f32 * unit),
-            Size::new(dx as f32 * unit, dy as f32 * unit),
-            color,
-        );
-    };
-    for y in 0..h {
-        let t = y as f32 / water as f32;
-        let tone = if y < water { mix(sky, haze, t) } else { mix(rock, sky, (t - 1.0) * 3.0) };
-        rect(0, y, w, 1, tone);
-    }
-    let r = h / 9;
-    for scale in [3, 2, 1] {
-        let d = r * scale;
-        rect(x_sun - d, y_sun - d, d * 2, d * 2, sun.scale_alpha(if scale == 1 { 1.0 } else { 0.12 }));
-    }
-    let mut n = seed;
-    let mut rand = |limit: i32| {
-        n = n.wrapping_mul(1664525).wrapping_add(1013904223);
-        (n >> 16) as i32 % limit
-    };
-    if !thumb {
-        for _ in 0..w / 5 {
-            rect(rand(w), rand(y_sun), 1, 1, sun.scale_alpha(0.6));
-        }
-        for _ in 0..12 {
-            let (x, y, length) = (rand(w), rand(water / 2) + h / 5, rand(20) + 6);
-            rect(x, y, length, 1, sun.scale_alpha(0.34));
-            rect(x + 4, y - 1, length / 2, 1, sun.scale_alpha(0.24));
-        }
-    }
-    for y in water..h {
-        rect(x_sun + rand(2 * r) - r * 2, y, rand(3 * r) + 1, 1, haze.scale_alpha(0.8));
-        rect(rand(w), y, rand(9) + 1, 1, haze.scale_alpha(0.4));
-    }
-    // Stepped ridges frame a valley around the sun. Each nearer ridge is darker.
-    for layer in 0..3 {
-        let tone = mix(rock, INK, layer as f32 * 0.39);
-        let base = water + layer * h / 8;
-        let mut ridge = 0;
-        for x in (0..w).step_by(2) {
-            let distance = (x - x_sun).abs().min(h);
-            ridge = (ridge + rand(5) - 2).clamp(-h / 10, h / 10);
-            let y = base - (distance * (4 + layer) / 10 + ridge + h / 8 - layer * h / 10).max(0);
-            rect(x, y, 2, (base - y).max(1), tone);
-            if layer > 0 && y < base - 2 && rand(5) == 0 {
-                let tall = rand(h / 6) + layer * 2;
-                rect(x, y - tall, 1, tall + 2, tone);
-                for j in 1..tall {
-                    let span = (j + 2) / 4;
-                    rect(x - span, y - tall + j, 2 * span + 1, 1, tone);
-                }
+    let unit = frame.width() / 24.0;
+    let mut block = |cx: i32, y: i32, radius: i32, height: i32, face: Color| {
+        for x in -radius..radius {
+            let slope = (if x < 0 { -x - 1 } else { x }) / 2;
+            let top = y + slope;
+            let edge = y + radius - slope;
+            let shade = if x < 0 { 0.22 } else { 0.47 };
+            for (a, b, tone) in [(top, edge, face), (edge, edge + height, mix(face, Color::BLACK, shade))] {
+                frame.fill_rectangle(
+                    Point::new((cx + x) as f32 * unit, a as f32 * unit),
+                    Size::new(unit + 0.1, (b - a) as f32 * unit),
+                    tone,
+                );
             }
         }
-    }
-    if !thumb {
-        // Only the right third reaches full brightness; labels sit on solid ink.
-        for x in 0..w {
-            let t = (x as f32 / w as f32 * 2.4 - 0.9).clamp(0.0, 1.0);
-            rect(x, 0, 1, h, INK.scale_alpha(1.0 - t * t));
-        }
+    };
+    block(12, 12, 6, 5, cliff);
+    block(12, 9, 10, 3, cliff);
+    block(12, 7, 10, 2, ground);
+    let (tree, stone) = if seed & 1 == 0 { (9, 17) } else { (15, 7) };
+    block(stone, 10, 2, 2, mix(cliff, Color::WHITE, 0.5));
+    block(tree, 6, 1, 6, cliff);
+    block(tree, 4, 4, 2, foliage);
+    block(tree, 2, 3, 2, mix(foliage, Color::WHITE, 0.15));
+    if seed & 2 == 0 {
+        block(tree, 0, 2, 2, mix(foliage, Color::WHITE, 0.35));
     }
 }
