@@ -8,7 +8,13 @@ The game runs in an empty root with only the files it needs:
 
 - Your home directory, SSH keys, browser profiles, other instances, `accounts.json` and `instance.cfg` do not exist inside the sandbox.
 - `/usr`, Java, assets, libraries and natives are mounted read-only.
-- Every write to the instance's `minecraft/` directory goes to a tmpfs and disappears on exit, except `options.txt`. That file holds the game's own settings (video, controls, sound, fullscreen), so they persist. If it is missing the wrapper creates it empty, and if it is a link the game does not start. Mod settings under `config/` are still discarded.
+- Every write to the instance's `minecraft/` directory goes to a private folder in `/tmp` and disappears on exit, except settings. When the game exits, the wrapper copies these back to the instance:
+  - `options.txt` (video, controls, sound, fullscreen, the chosen resource packs), plus OptiFine's `optionsof.txt` and `optionsshaders.txt`
+  - `servers.dat`, the multiplayer server list
+  - everything under `config/`: mod settings, including the chosen shader pack in `oculus.properties` or `iris.properties`
+  - `shaderpacks/*.txt`, each shader pack's options
+
+  It copies only plain files. It does not follow links on either side, so a mod cannot copy a host file into the instance or write through a link to one. Deleted settings are not deleted on the host. Code folders such as `mods/` and `kubejs/` never persist, because the first launch of a new version runs without the sandbox. If the game is killed instead of quit, that session's settings are lost. After the circuit breaker fires, nothing is copied back.
 - Saves are empty and disposable by default. `--keep-saves` mounts only this instance's `saves/` directory as writable.
 - There is no network by default. `--online` shares the host network.
 - There is no D-Bus socket and the environment is cleared. A mod cannot reach your session bus or read your environment variables.
@@ -31,7 +37,7 @@ The breaker cannot see a mod trying to read a file outside the sandbox: such fil
 
 - **The Minecraft session token.** Prism passes it to Java, so a mod can read it. With `--online` a mod can also send it out. This is accepted, not fixed.
 - **Worlds you keep.** With `--keep-saves`, a mod can corrupt or delete that instance's saves. Back them up.
-- **Game settings.** A mod can rewrite `options.txt`, for example your key bindings, and the change persists.
+- **Game and mod settings.** A mod can rewrite the settings above, for example your key bindings, another mod's config or a server's address in the server list, and the change persists. That can break the instance but not reach the rest of the computer.
 - **Your LAN and localhost with `--online`.** The game shares the host network namespace, so it can reach local services.
 - **Audio with `--audio`.** The PulseAudio socket allows recording as well as playback.
 - **Prism itself.** The wrapper protects the game process only. A modpack archive can carry its own `instance.cfg`, so check an imported instance's custom commands before launching it. [INFERENCE: not tested with a malicious import.]
@@ -156,7 +162,10 @@ picture again.
 
 Without a window manager the game window does not fill the screen by itself.
 Turn on fullscreen in the game's video settings or with F11 once. It is saved
-in `options.txt` like the other game settings.
+like the other game settings.
+
+Add resource packs and shader packs through Prism's instance pages. The game
+sees them, but files added from inside the game are discarded.
 
 A small helper runs next to Xwayland. It gives each new game window the
 keyboard focus, because the game captures the mouse only while its window has
@@ -204,8 +213,9 @@ mod as safe. A mod shares the game JVM and could falsify its console output.
 
    The probe checks that fake documents, startup files, private data, storage
    and another instance are hidden. It truncates a disposable file and creates
-   mock mod, config and save files. After exit the **host** compares the test
-   files byte for byte. Only the new save may persist, and only with `--keep-saves`.
+   mock mod, settings and save files, a link to a host file in `config/`, and
+   deletes a setting. After exit the **host** compares the test files byte for
+   byte. Only the settings may persist, and the new save only with `--keep-saves`.
 
 3. **Launch the checklist below**, starting with no flags. While the game is
    running, use the host PID of its Java process (not Prism or Xwayland):
