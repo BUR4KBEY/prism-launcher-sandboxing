@@ -8,7 +8,7 @@ The game runs in an empty root with only the files it needs:
 
 - Your home directory, SSH keys, browser profiles, other instances, `accounts.json` and `instance.cfg` do not exist inside the sandbox.
 - `/usr`, Java, assets, libraries and natives are mounted read-only.
-- Every write to the instance's `minecraft/` directory goes to a tmpfs and disappears on exit.
+- Every write to the instance's `minecraft/` directory goes to a tmpfs and disappears on exit, except `options.txt`. That file holds the game's own settings (video, controls, sound, fullscreen), so they persist. If it is missing the wrapper creates it empty, and if it is a link the game does not start. Mod settings under `config/` are still discarded.
 - Saves are empty and disposable by default. `--keep-saves` mounts only this instance's `saves/` directory as writable.
 - There is no network by default. `--online` shares the host network.
 - There is no D-Bus socket and the environment is cleared. A mod cannot reach your session bus or read your environment variables.
@@ -31,6 +31,7 @@ The breaker cannot see a mod trying to read a file outside the sandbox: such fil
 
 - **The Minecraft session token.** Prism passes it to Java, so a mod can read it. With `--online` a mod can also send it out. This is accepted, not fixed.
 - **Worlds you keep.** With `--keep-saves`, a mod can corrupt or delete that instance's saves. Back them up.
+- **Game settings.** A mod can rewrite `options.txt`, for example your key bindings, and the change persists.
 - **Your LAN and localhost with `--online`.** The game shares the host network namespace, so it can reach local services.
 - **Audio with `--audio`.** The PulseAudio socket allows recording as well as playback.
 - **Prism itself.** The wrapper protects the game process only. A modpack archive can carry its own `instance.cfg`, so check an imported instance's custom commands before launching it. [INFERENCE: not tested with a malicious import.]
@@ -137,7 +138,7 @@ Per-instance settings can override it. Add flags after the command:
 
 | Flags | Meaning |
 | --- | --- |
-| (none) | Offline, no audio, nothing persists |
+| (none) | Offline, no audio, only game settings persist |
 | `--keep-saves` | Offline, saves persist |
 | `--keep-saves --audio` | Offline, saves persist, with sound |
 | `--keep-saves --online --audio` | Saves persist, network and sound |
@@ -153,14 +154,9 @@ other compositors Xwayland keeps its default 640x480 screen and stretches it
 over the monitor. Moving the game to another monitor after launch scales the
 picture again.
 
-Without a window manager the game window does not fill the screen by itself,
-and a fullscreen toggle made in game is lost on exit like every other game
-write. Put the setting in the instance's `minecraft/options.txt` on the host
-instead:
-
-```text
-fullscreen:true
-```
+Without a window manager the game window does not fill the screen by itself.
+Turn on fullscreen in the game's video settings or with F11 once. It is saved
+in `options.txt` like the other game settings.
 
 A small helper runs next to Xwayland. It gives each new game window the
 keyboard focus, because the game captures the mouse only while its window has
