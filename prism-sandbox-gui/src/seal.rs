@@ -59,6 +59,10 @@ impl<Message> Program<Message> for Seal {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        // The software renderer repaints only where the new drawing lies, so a
+        // lifted arc that drops back would leave its old pixels. Covering the
+        // whole canvas every frame makes it repaint all of it.
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), iced::Color::TRANSPARENT);
         let center = frame.center();
         let unit = bounds.width.min(bounds.height) / 2.0;
         let (width, lift) = if self.labelled { (unit * 0.085, unit * 0.13) } else { (unit * 0.13, unit * 0.14) };
