@@ -75,11 +75,11 @@ fn middle(text: &str, max: usize) -> String {
 // shortcut: assumes an average glyph width, so a cut can land a few characters
 // early or late; clipping catches the rest. Upgrade when iced can ellipsize.
 fn fits(width: f32, size: f32) -> usize {
-    (width / (size * 0.5)).max(1.0) as usize
+    (width / (size * 0.58)).max(1.0) as usize
 }
 
 fn mono_fits(width: f32) -> usize {
-    (width / (12.0 * theme::MONO_ADVANCE)).max(1.0) as usize
+    (width / (theme::SMALL_SIZE * theme::MONO_ADVANCE)).max(1.0) as usize
 }
 
 fn tip<'a>(content: impl Into<Element<'a, Message>>, full: String) -> Element<'a, Message> {
@@ -138,7 +138,11 @@ impl App {
         }
         let primary = std::ptr::fn_addr_eq(act.style, theme::primary as Style);
         let focused = self.focusable(&act.message, primary);
-        button(content.push(strong(act.label)))
+        let content = content.push(strong(act.label));
+        // A full-width button keeps its label in the middle.
+        let content: Element<'_, Message> =
+            if fill { container(content).center_x(Fill).into() } else { content.into() };
+        button(content)
             .padding(if act.small { [S4, S12] } else { [S8, S16] })
             .style(theme::ring(act.style, focused))
             .on_press_maybe(act.message)
@@ -345,7 +349,9 @@ impl App {
                 column![
                     strong(ellipsize(&instance.name, fits(text_width, theme::BODY_SIZE)))
                         .wrapping(text::Wrapping::None),
-                    small(status).color(color).wrapping(text::Wrapping::None)
+                    small(ellipsize(&status, fits(text_width, theme::SMALL_SIZE)))
+                        .color(color)
+                        .wrapping(text::Wrapping::None)
                 ]
                 .spacing(S4)
                 .clip(true)
@@ -584,8 +590,9 @@ impl App {
             if instance.meta.is_empty() { "Minecraft version unknown".to_owned() } else { instance.meta.clone() };
         // Two lines of the name at most, then an ellipsis.
         let name_width = width - SEAL - S16;
-        let name = ellipsize(&instance.name, fits(name_width, 28.0) * 2 - 6);
-        let name = container(display(name)).max_height(2.0 * 28.0 * 1.15 + 1.0).clip(true);
+        let name = ellipsize(&instance.name, fits(name_width, theme::DISPLAY_SIZE) * 2 - 6);
+        let lines = 2.0 * theme::DISPLAY_SIZE * theme::DISPLAY_LINE;
+        let name = container(display(name)).max_height(lines + 1.0).clip(true);
         let mut heading_column =
             column![tip(name, instance.name.clone()), small(meta).color(MUTED), pill(color, symbol, status)]
                 .spacing(S8)
@@ -747,7 +754,7 @@ impl App {
         };
         let label_width = theme::DETAIL_LABEL;
         let line = |label: &'a str, value: String| -> Element<'a, Message> {
-            let shown = middle(&value, mono_fits(width - label_width));
+            let shown = middle(&value, mono_fits(width - label_width - S16));
             row![small(label).color(MUTED).width(label_width), tip(mono(shown).color(SOFT), value)].into()
         };
         let details = column![
@@ -914,7 +921,8 @@ impl App {
                 .style(theme::tick(focused))
                 .width(Fill);
             let file = self.tilde(&change.file);
-            let mut facts = column![tip(mono(middle(&file, mono_fits(width - S32))).color(MUTED), file)].spacing(S4);
+            let mut facts =
+                column![tip(mono(middle(&file, mono_fits(width - S32 - S16))).color(MUTED), file)].spacing(S4);
             if change.id != ChangeId::Script {
                 let from_to = format!("{} → {}", self.short(&change.old), self.short(&change.new));
                 facts = facts.push(mono(from_to).color(SOFT));

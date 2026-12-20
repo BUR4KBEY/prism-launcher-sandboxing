@@ -126,10 +126,14 @@ fn role<'a>(content: impl text::IntoFragment<'a>, font: Font, size: f32, line: f
 }
 
 pub const BODY_SIZE: f32 = 14.0;
+pub const SMALL_SIZE: f32 = 12.0;
+/// Display size and line height, for fitting a name into two lines.
+pub const DISPLAY_SIZE: f32 = 28.0;
+pub const DISPLAY_LINE: f32 = 1.15;
 
 /// Instance name, empty-state title.
 pub fn display<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    role(content, EXTRABOLD, 28.0, 1.15)
+    role(content, EXTRABOLD, DISPLAY_SIZE, DISPLAY_LINE)
 }
 
 /// App name, dialog title.
@@ -153,17 +157,17 @@ pub fn strong<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
 
 /// Status, captions, hints.
 pub fn small<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    role(content, REGULAR, 12.0, 1.35)
+    role(content, REGULAR, SMALL_SIZE, 1.35)
 }
 
 /// Section captions and pill text.
 pub fn caption<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    role(content, SEMIBOLD, 12.0, 1.35)
+    role(content, SEMIBOLD, SMALL_SIZE, 1.35)
 }
 
 /// Paths, commands, flags and counts.
 pub fn mono<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    role(content, MONO, 12.0, 1.35)
+    role(content, MONO, SMALL_SIZE, 1.35)
 }
 
 /// Average advance of a JetBrains Mono glyph, in em.
