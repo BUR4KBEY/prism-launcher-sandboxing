@@ -133,7 +133,16 @@ enum Message {
     /// The window got focus: Prism or an editor may have changed the files.
     Refresh,
     MoveAside,
+    /// Save the change that failed to save.
+    Retry,
     Tick(Instant),
+}
+
+/// A permission change that could not be written. The screen still shows the old value.
+struct Failure {
+    folder: String,
+    options: Options,
+    error: String,
 }
 
 struct App {
@@ -145,7 +154,12 @@ struct App {
     /// What is wrong with the settings file. While set, the file is never
     /// overwritten: the user may have edited it by hand.
     locked: Option<String>,
-    error: Option<String>,
+    /// The file as last read or written, `None` if it did not exist. A write
+    /// only happens while the file on disk still matches it.
+    loaded: Option<String>,
+    failure: Option<Failure>,
+    /// One-line message about the settings file, such as a reload.
+    notice: Option<String>,
     prism: Prism,
     selected: Option<String>,
     search: String,
@@ -165,7 +179,9 @@ impl App {
             config_path: config_home.join("prism-sandbox/instances.json"),
             config: BTreeMap::new(),
             locked: None,
-            error: None,
+            loaded: None,
+            failure: None,
+            notice: None,
             selected: prism.instances.first().map(|instance| instance.folder.clone()),
             prism,
             search: String::new(),
@@ -181,23 +197,59 @@ impl App {
 
     fn load(&mut self) {
         let path = self.config_path.display();
-        (self.config, self.locked) = match fs::read_to_string(&self.config_path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
+        let raw = fs::read_to_string(&self.config_path);
+        (self.config, self.locked) = match &raw {
+            Ok(raw) => match serde_json::from_str(raw) {
                 Ok(config) => (config, None),
                 Err(err) => (BTreeMap::new(), Some(format!("{path} is invalid: {err}"))),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), None),
             Err(err) => (BTreeMap::new(), Some(format!("Cannot read {path}: {err}"))),
         };
+        self.loaded = raw.ok();
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    /// True if something else wrote the settings file since the app read it.
+    fn changed_on_disk(&self) -> bool {
+        fs::read_to_string(&self.config_path).ok() != self.loaded
+    }
+
+    /// Writes `config` and returns the text written.
+    fn save(&self, config: &BTreeMap<String, Options>) -> std::io::Result<String> {
         let dir = self.config_path.parent().expect("config path has a parent");
         fs::create_dir_all(dir)?;
         // Write then rename, so the wrapper never reads a half-written file.
         let temp = dir.join(".instances.json.tmp");
-        fs::write(&temp, serde_json::to_string_pretty(&self.config)? + "\n")?;
-        fs::rename(&temp, &self.config_path)
+        let raw = serde_json::to_string_pretty(config)? + "\n";
+        fs::write(&temp, &raw)?;
+        fs::rename(&temp, &self.config_path)?;
+        Ok(raw)
+    }
+
+    /// Writes `config` if the file is unchanged since it was read. Otherwise
+    /// reloads it, says so and returns `Err(None)`. Memory changes only after
+    /// a successful write.
+    fn commit(&mut self, config: BTreeMap<String, Options>) -> Result<(), Option<String>> {
+        if self.reload_if_changed() {
+            return Err(None);
+        }
+        match self.save(&config) {
+            Ok(raw) => {
+                (self.config, self.loaded) = (config, Some(raw));
+                Ok(())
+            }
+            Err(err) => Err(Some(format!("Could not save {}: {err}", self.config_path.display()))),
+        }
+    }
+
+    fn reload_if_changed(&mut self) -> bool {
+        let changed = self.changed_on_disk();
+        if changed {
+            self.load();
+            self.notice =
+                Some("The settings file changed outside this app. It was reloaded and nothing was saved.".into());
+        }
+        changed
     }
 
     fn selected(&self) -> Option<&Instance> {
@@ -225,16 +277,21 @@ impl App {
         }
     }
 
-    fn set(&mut self, options: Options) {
-        let (Some(folder), None) = (self.selected.clone(), &self.locked) else {
+    fn set(&mut self, folder: String, options: Options) {
+        if self.locked.is_some() {
             return;
-        };
-        if options == Options::default() {
-            self.config.remove(&folder);
-        } else {
-            self.config.insert(folder, options);
         }
-        self.error = self.save().err().map(|err| format!("Could not save {}: {err}", self.config_path.display()));
+        let mut config = self.config.clone();
+        if options == Options::default() {
+            config.remove(&folder);
+        } else {
+            config.insert(folder.clone(), options);
+        }
+        self.notice = None;
+        self.failure = match self.commit(config) {
+            Err(Some(error)) => Some(Failure { folder, options, error }),
+            _ => None,
+        };
         self.animate();
     }
 
@@ -242,6 +299,9 @@ impl App {
         if let Some(problem) = &self.locked {
             let detail = format!("{problem}. Fix it or move it aside, then apply again.");
             self.dialog = Some(Err(Refusal { title: "Fix the settings file first", detail }));
+            return;
+        }
+        if self.reload_if_changed() {
             return;
         }
         // Apply drops the flags from wrapper commands. Keep what they granted
@@ -258,19 +318,21 @@ impl App {
             }
         }
         if !moved.is_empty()
-            && let Err(err) = self.save()
+            && let Err(err) = self.save(&self.config)
         {
+            self.load();
             let detail = format!("Could not save {}: {err}", self.config_path.display());
             self.dialog = Some(Err(Refusal { title: "Your settings couldn't be saved", detail }));
             return;
         }
+        self.loaded = fs::read_to_string(&self.config_path).ok();
         self.dialog = Some(prism::apply(&self.home, &self.proc).map(|steps| moved.into_iter().chain(steps).collect()));
         self.refresh();
     }
 
     fn refresh(&mut self) {
         self.prism = Prism::read(&self.home);
-        if self.locked.is_some() {
+        if self.changed_on_disk() {
             self.load();
         }
         if self.selected().is_none() {
@@ -286,14 +348,23 @@ impl App {
                 self.animate();
             }
             Message::Toggle(index) => {
-                let Some(instance) = self.selected() else {
+                let Some(folder) = self.selected.clone() else {
                     return;
                 };
-                let mut flags = self.settings(&instance.folder).flags();
+                let mut flags = self.settings(&folder).flags();
                 flags[index] = !flags[index];
-                self.set(Options::new(flags[0], flags[1], flags[2]));
+                self.set(folder, Options::new(flags[0], flags[1], flags[2]));
             }
-            Message::Preset(options) => self.set(options),
+            Message::Preset(options) => {
+                if let Some(folder) = self.selected.clone() {
+                    self.set(folder, options);
+                }
+            }
+            Message::Retry => {
+                if let Some(Failure { folder, options, .. }) = self.failure.take() {
+                    self.set(folder, options);
+                }
+            }
             Message::Search(search) => self.search = search,
             Message::Filter(filter) => self.filter = filter,
             Message::Apply => self.apply(),
@@ -301,10 +372,9 @@ impl App {
             Message::Refresh => self.refresh(),
             Message::MoveAside => {
                 // Kept, not deleted: it may hold choices the user wants to copy back.
-                match fs::rename(&self.config_path, self.config_path.with_extension("json.broken")) {
-                    Ok(()) => self.error = None,
-                    Err(err) => self.error = Some(format!("Could not move {}: {err}", self.config_path.display())),
-                }
+                self.notice = fs::rename(&self.config_path, self.config_path.with_extension("json.broken"))
+                    .err()
+                    .map(|err| format!("Could not move {}: {err}", self.config_path.display()));
                 self.load();
                 self.animate();
             }
@@ -349,6 +419,9 @@ impl App {
         });
         if let Some(problem) = &self.locked {
             stage = stage.push(self.broken(problem));
+        }
+        if let Some(failure) = &self.failure {
+            stage = stage.push(self.unsaved(failure));
         }
         let stage = container(stage.push(detail).push(self.footer())).center_x(Fill).height(Fill).style(theme::stage);
         let base = row![self.sidebar(), container(space()).width(1).height(Fill).style(theme::rule), stage];
@@ -413,10 +486,12 @@ impl App {
         }) {
             shown += 1;
             let granted = self.granted(instance);
-            let sandboxed = !is_exposed(&instance);
+            // A broken settings file stops every launch, so it outranks the sandbox state.
+            let sandboxed = !is_exposed(&instance) && self.locked.is_none();
             let open: Vec<_> =
                 PERMISSIONS.iter().zip(granted.flags()).filter(|(_, on)| *on).map(|(p, _)| p.short).collect();
             let (status, color) = match (sandboxed, open.is_empty()) {
+                (false, _) if self.locked.is_some() => ("Won't start".to_owned(), RED),
                 (false, _) => ("Not sandboxed".to_owned(), RED),
                 (true, true) => ("Sealed".to_owned(), theme::mix(MUTED, MINT, 0.55)),
                 (true, false) => (format!("{} open", open.join(" + ")), AMBER),
@@ -540,6 +615,62 @@ impl App {
         .into()
     }
 
+    fn unsaved<'a>(&'a self, failure: &'a Failure) -> Element<'a, Message> {
+        container(
+            row![
+                container(icon(theme::WARNING, 20.0, RED)).padding(11).style(theme::badge(RED)),
+                column![
+                    text("Your change wasn't saved").font(STRONG).size(16),
+                    text(self.short(&failure.error)).font(MONO).size(12).color(theme::mix(RED, TEXT, 0.45)),
+                    text("The switches show what the settings file still says. Fix the problem, then try again.")
+                        .size(13)
+                        .color(SOFT),
+                ]
+                .spacing(5)
+                .width(Fill),
+                button(text("Try again").font(STRONG).size(14))
+                    .on_press(Message::Retry)
+                    .padding([11, 18])
+                    .style(theme::action(false)),
+            ]
+            .spacing(16)
+            .align_y(Center),
+        )
+        .padding(16)
+        .style(theme::card(RED, 1.0))
+        .into()
+    }
+
+    /// What a page shows instead of switches when they would not mean anything.
+    fn blocked<'a>(&'a self, instance: &'a Instance) -> Element<'a, Message> {
+        let (title, body) = match (&self.locked, &instance.guard) {
+            (Some(_), _) => (
+                "Won't start",
+                "The settings file is broken, so the sandbox refuses to launch any instance. Fix the file to see and change what this instance may do.".to_owned(),
+            ),
+            (None, Guard::Exposed(why)) => (
+                "Not sandboxed",
+                format!("{why} A mod in this instance can reach everything you can: your home folder, SSH keys and browser profiles. Apply to Prism fixes it."),
+            ),
+            (None, _) => unreachable!("only called for a locked file or an exposed instance"),
+        };
+        let mut card = column![
+            row![icon(theme::SHIELD_OFF, 20.0, RED), text(title).font(STRONG).size(16)].spacing(10).align_y(Center),
+            text(body).size(14).color(SOFT),
+        ]
+        .spacing(10);
+        if self.locked.is_none() {
+            let settings = self.settings(&instance.folder).flags();
+            let stored: Vec<_> = PERMISSIONS
+                .iter()
+                .zip(settings)
+                .map(|(p, on)| format!("{} {}", p.short, if on { "open" } else { "sealed" }))
+                .collect();
+            card = card.push(text(format!("Once sandboxed: {}.", stored.join(", "))).size(13).color(MUTED));
+        }
+        container(card).padding(18).width(Fill).style(theme::card(RED, 1.0)).into()
+    }
+
     fn detail<'a>(&'a self, instance: &'a Instance) -> Element<'a, Message> {
         let granted = self.granted(instance);
         let settings = self.settings(&instance.folder);
@@ -548,6 +679,7 @@ impl App {
         let open = granted.flags().into_iter().filter(|on| *on).count();
 
         let (guard_color, guard_glyph, guard_text) = match &instance.guard {
+            _ if locked => (RED, theme::SHIELD_OFF, "Won't start"),
             Guard::Global => (MINT, theme::SHIELD_CHECK, "Sandboxed by Prism's wrapper command"),
             Guard::Own => (MINT, theme::SHIELD_CHECK, "Sandboxed by its own wrapper command"),
             Guard::Exposed(_) => (RED, theme::SHIELD_OFF, "Not sandboxed"),
@@ -594,12 +726,11 @@ impl App {
             };
             heading = heading.push(text(verdict).size(14.5).color(SOFT));
         }
-        if let Guard::Exposed(why) = &instance.guard {
-            heading = heading.push(note(
-                RED,
-                theme::WARNING,
-                format!("{why} A mod in this instance can reach everything you can. Apply to Prism fixes it."),
-            ));
+        if locked || matches!(instance.guard, Guard::Exposed(_)) {
+            return column![heading, self.blocked(instance)]
+                .spacing(22)
+                .padding(Padding { top: 6.0, bottom: 8.0, ..Padding::ZERO })
+                .into();
         }
         if instance.flags != Options::default() {
             let flags: Vec<_> =
@@ -733,12 +864,15 @@ impl App {
     }
 
     fn footer(&self) -> Element<'_, Message> {
-        let status = match &self.error {
-            Some(error) => row![icon(theme::WARNING, 13.0, RED), text(error).size(12.5).color(RED)],
-            None => row![
+        let status = match (&self.notice, &self.locked, &self.failure) {
+            (Some(notice), _, _) => {
+                row![icon(theme::WARNING, 13.0, AMBER), text(self.short(notice)).size(12.5).color(SOFT)]
+            }
+            (None, None, None) => row![
                 icon(theme::CHECK, 13.0, MINT),
                 text("Saved as you go. Changes apply the next time an instance launches.").size(12.5).color(MUTED)
             ],
+            _ => row![],
         };
         row![
             status.spacing(8).align_y(Center),
@@ -873,7 +1007,9 @@ mod tests {
         let prism = root.path().join(".local/share/PrismLauncher");
         fs::create_dir_all(prism.join("instances/ATM10")).unwrap();
         fs::write(prism.join("instances/ATM10/instance.cfg"), "[General]\nname=All the Mods 10\n").unwrap();
-        fs::write(prism.join("prismlauncher.cfg"), "[General]\n").unwrap();
+        let wrapper = root.path().join(".local/bin/prism-sandbox");
+        fs::write(prism.join("prismlauncher.cfg"), format!("[General]\nWrapperCommand={}\n", wrapper.display()))
+            .unwrap();
         if let Some(config) = config {
             fs::create_dir_all(root.path().join("prism-sandbox")).unwrap();
             fs::write(root.path().join("prism-sandbox/instances.json"), config).unwrap();
@@ -885,11 +1021,18 @@ mod tests {
     }
 
     fn click(app: &mut App, label: &str) {
+        assert!(try_click(app, label), "no control labelled {label:?}");
+    }
+
+    fn try_click(app: &mut App, label: &str) -> bool {
         let mut ui = simulator(app.view());
-        ui.click(label).unwrap();
+        if ui.click(label).is_err() {
+            return false;
+        }
         for message in ui.into_messages() {
             app.update(message);
         }
+        true
     }
 
     fn saved(app: &App) -> serde_json::Value {
@@ -921,8 +1064,11 @@ mod tests {
         let raw = r#"{"ATM10": {"online": true}}"#;
         let (_root, mut app) = setup(Some(raw));
         assert!(app.locked.as_deref().unwrap().contains("is invalid"));
-        click(&mut app, "Network");
-        click(&mut app, "Multiplayer");
+        // No sealed or open claim while no instance can start.
+        assert!(!try_click(&mut app, "Network"));
+        assert!(!try_click(&mut app, "Multiplayer"));
+        assert!(!try_click(&mut app, "Sealed"));
+        assert!(!try_click(&mut app, "Saved as you go. Changes apply the next time an instance launches."));
         click(&mut app, "Apply to Prism");
         assert_eq!(fs::read_to_string(&app.config_path).unwrap(), raw);
         assert!(matches!(&app.dialog, Some(Err(refusal)) if refusal.title == "Fix the settings file first"));
@@ -935,10 +1081,61 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_leaves_the_screen_on_the_old_value_until_retried() {
+        let (root, mut app) = setup(Some("{}"));
+        let blocker = root.path().join("prism-sandbox/.instances.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+
+        click(&mut app, "Network");
+        assert_eq!(app.settings("ATM10"), Options::default());
+        assert!(app.failure.is_some());
+        assert_eq!(fs::read_to_string(&app.config_path).unwrap(), "{}");
+
+        fs::remove_dir(&blocker).unwrap();
+        click(&mut app, "Try again");
+        assert!(app.failure.is_none());
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
+    }
+
+    #[test]
+    fn an_outside_edit_is_reloaded_instead_of_overwritten() {
+        let (_root, mut app) = setup(Some("{}"));
+        let outside = r#"{"ATM10": {"keep_saves": true, "online": false, "audio": false}}"#;
+        fs::write(&app.config_path, outside).unwrap();
+
+        click(&mut app, "Network");
+        assert_eq!(fs::read_to_string(&app.config_path).unwrap(), outside);
+        assert_eq!(app.settings("ATM10"), Options::new(true, false, false));
+        assert!(app.notice.is_some());
+
+        // The next change starts from what the file says now.
+        click(&mut app, "Network");
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": true, "audio": false}}));
+
+        // Focus also picks up outside edits.
+        fs::write(&app.config_path, "{}").unwrap();
+        app.update(Message::Refresh);
+        assert_eq!(app.settings("ATM10"), Options::default());
+    }
+
+    #[test]
+    fn an_instance_without_the_sandbox_has_no_switches() {
+        let (root, mut app) = setup(None);
+        let cfg = root.path().join(".local/share/PrismLauncher/instances/ATM10/instance.cfg");
+        fs::write(&cfg, "[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand=mangohud\n").unwrap();
+        app.update(Message::Refresh);
+        assert!(!try_click(&mut app, "Network"));
+        assert!(!try_click(&mut app, "Locked down"));
+        assert!(!try_click(&mut app, "Sealed"));
+        assert!(fs::metadata(&app.config_path).is_err());
+    }
+
+    #[test]
     fn apply_keeps_what_wrapper_command_flags_granted() {
         let (root, mut app) = setup(Some(r#"{"ATM10": {"keep_saves": false, "online": false, "audio": true}}"#));
         let wrapper = root.path().join(".local/bin/prism-sandbox");
         let cfg = root.path().join(".local/share/PrismLauncher/instances/ATM10/instance.cfg");
+        fs::write(root.path().join(".local/share/PrismLauncher/prismlauncher.cfg"), "[General]\n").unwrap();
         fs::write(
             &cfg,
             format!(
