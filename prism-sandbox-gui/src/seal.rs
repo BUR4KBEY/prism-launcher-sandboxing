@@ -25,6 +25,35 @@ impl Seal {
     }
 }
 
+/// The app icon from `packaging/arch/prism-sandbox.svg`, flat: a closed mint
+/// ring around a lock. Not a status, so it never changes.
+pub struct Logo;
+
+impl<Message> Program<Message> for Logo {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (center, size) = (frame.center(), bounds.width.min(bounds.height));
+        let tile = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), (size * 0.22).into());
+        frame.fill(&tile, theme::RAISED);
+        frame.stroke(&tile, Stroke::default().with_color(LINE).with_width(1.0));
+        let ring = Stroke::default().with_color(MINT).with_width(size * 0.06).with_line_cap(LineCap::Round);
+        frame.stroke(&Path::circle(center, size * 0.3), ring);
+        frame.fill_text(Text {
+            content: theme::LOCK.to_string(),
+            position: center,
+            color: theme::TEXT,
+            size: (size * 0.3).into(),
+            font: theme::ICONS,
+            align_x: iced::widget::text::Alignment::Center,
+            align_y: Vertical::Center,
+            ..Text::default()
+        });
+        vec![frame.into_geometry()]
+    }
+}
+
 impl<Message> Program<Message> for Seal {
     type State = ();
 

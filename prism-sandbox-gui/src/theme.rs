@@ -73,6 +73,19 @@ pub const SMALL_BADGE: f32 = 24.0;
 /// Space the focus ring takes around a control: 2 gap, 2 ring.
 pub const RING: f32 = 4.0;
 
+// §6 Layout. Breakpoints on the window width, then on the content width.
+pub const WIDE: f32 = 960.0;
+pub const MEDIUM: f32 = 720.0;
+pub const LIST_WIDE: f32 = 280.0;
+pub const LIST_MEDIUM: f32 = 240.0;
+pub const CONTENT_MAX: f32 = 880.0;
+pub const DIALOG_MAX: f32 = 560.0;
+pub const BANNER_SPLIT: f32 = 560.0;
+pub const PRESETS_SPLIT: f32 = 480.0;
+/// A text block is never narrower than this; the row becomes a column instead.
+pub const TEXT_MIN: f32 = 160.0;
+pub const DETAIL_LABEL: f32 = 120.0;
+
 // §4 Icons and seals.
 pub const ICON_SMALL: f32 = 14.0;
 pub const ICON: f32 = 16.0;
@@ -479,6 +492,11 @@ pub fn search_icon() -> text_input::Icon<Font> {
         spacing: S8,
         side: text_input::Side::Left,
     }
+}
+
+/// A thin scrollbar that overlays the content instead of reserving a gutter.
+pub fn scrollbar() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2))
 }
 
 /// Overlays the content: no gutter, so edges line up whether it scrolls or not.
