@@ -1,8 +1,8 @@
 //! Per-instance sandbox settings for prism-sandbox. The wrapper reads the same
 //! file on every launch, keyed by the instance's folder name.
 
+mod landscape;
 mod prism;
-mod seal;
 mod theme;
 mod view;
 
@@ -52,43 +52,29 @@ struct Permission {
     glyph: char,
     sealed: &'static str,
     open: &'static str,
-    /// Completes "A mod can ...".
-    risk: &'static str,
-    /// Complete "Mods here can ..." and "They can't ...".
-    can: &'static str,
-    cannot: &'static str,
 }
 
 const PERMISSIONS: [Permission; 3] = [
     Permission {
-        title: "Saves",
+        title: "Keep worlds",
         short: "Saves",
         glyph: theme::SAVES,
-        sealed: "Worlds are disposable. Each launch starts empty.",
-        open: "The saves folder is writable and survives exit.",
-        risk: "corrupt or delete these worlds. Back them up.",
-        can: "change this instance's worlds",
-        cannot: "keep any file",
+        sealed: "Existing worlds stay hidden. New worlds disappear on exit.",
+        open: "Mods can change or delete this pack’s saved worlds. Keep a backup.",
     },
     Permission {
         title: "Network",
         short: "Network",
         glyph: theme::NETWORK,
-        sealed: "No network at all. Singleplayer only.",
-        open: "Shares your network, for multiplayer.",
-        risk: "reach your LAN and localhost, and leak your session token.",
-        can: "use your network",
-        cannot: "reach the network",
+        sealed: "Offline. Allow to join servers and give mods access to local services and the internet.",
+        open: "Mods can reach your LAN and localhost, and send out your session token.",
     },
     Permission {
-        title: "Audio",
+        title: "Sound & microphone",
         short: "Audio",
         glyph: theme::AUDIO,
-        sealed: "Silent. No sound device, no audio socket.",
-        open: "Sound plays through PulseAudio.",
-        risk: "record through that socket too.",
-        can: "use your audio, microphone included",
-        cannot: "use sound",
+        sealed: "Muted. Allow to hear the game and let mods record from your microphone.",
+        open: "Game audio is on. Mods can also record from your microphone.",
     },
 ];
 
@@ -112,7 +98,7 @@ const ALWAYS_SEALED: [&str; 7] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Filter {
     All,
-    Open,
+    Online,
     Exposed,
 }
 
@@ -125,6 +111,7 @@ enum Message {
     Toggle(usize),
     Preset(Options),
     Search(String),
+    ClearQuery,
     Filter(Filter),
     /// Narrow windows: from an instance's page back to the list.
     Back,
@@ -138,6 +125,7 @@ enum Message {
     Undo,
     /// Reopen the last result.
     ShowLast,
+    Details,
     /// Restore the permissions the last switch or preset replaced.
     UndoPermission,
     CloseDialog,
@@ -188,6 +176,7 @@ enum Origin {
 }
 
 enum Dialog {
+    Details,
     Review {
         plan: Plan,
         ticked: Vec<ChangeId>,
@@ -259,7 +248,7 @@ struct App {
     search_focus: Option<bool>,
     /// Text to put on the clipboard after this update.
     copy: Option<String>,
-    /// One per permission, for the selected instance. They drive the switches and the seal.
+    /// One animation per permission for the selected instance.
     switches: [Animation<bool>; 3],
     now: Instant,
 }
@@ -360,6 +349,8 @@ impl App {
         let changed = self.changed_on_disk();
         if changed {
             self.load();
+            self.follow();
+            self.change_bar = None;
             self.notice =
                 Some("The settings file changed outside this app. It was reloaded and nothing was saved.".into());
         }
@@ -408,6 +399,10 @@ impl App {
             Err(Some(error)) => Some(Failure { folder, options, error: error.clone() }),
             _ => None,
         };
+        // Keep editing the same pack when revoking its last matching permission.
+        if self.filter == Filter::Online && !self.selected_granted().online {
+            self.filter = Filter::All;
+        }
         self.animate();
         result.is_ok()
     }
@@ -495,7 +490,12 @@ impl App {
         }
         self.change_bar = None;
         self.last = Some(prism::apply(&self.home, &plan, &ticked));
+        self.show_result();
+    }
+
+    fn show_result(&mut self) {
         self.dialog = Some(Dialog::Result { error: None });
+        self.set_focus(Some(Message::CloseDialog));
         self.refresh();
     }
 
@@ -508,8 +508,7 @@ impl App {
         if let Some(last) = &self.last {
             self.last = Some(prism::undo(last));
         }
-        self.dialog = Some(Dialog::Result { error: None });
-        self.refresh();
+        self.show_result();
     }
 
     fn set_focus(&mut self, focus: Option<Message>) {
@@ -530,6 +529,18 @@ impl App {
         self.dialog = Some(dialog);
     }
 
+    fn matches_filter(&self, instance: &Instance, filter: Filter) -> bool {
+        match filter {
+            Filter::All => true,
+            Filter::Online => {
+                self.locked.is_none()
+                    && matches!(instance.guard, prism::Guard::Global | prism::Guard::Own)
+                    && self.granted(instance).online
+            }
+            Filter::Exposed => matches!(instance.guard, prism::Guard::Exposed(_)),
+        }
+    }
+
     /// The instances the search and the filter let through, in list order.
     fn visible(&self) -> Vec<&Instance> {
         let needle = self.search.to_lowercase();
@@ -537,23 +548,22 @@ impl App {
             .instances
             .iter()
             .filter(|instance| {
-                instance.name.to_lowercase().contains(&needle) || instance.folder.to_lowercase().contains(&needle)
+                needle.is_empty()
+                    || instance.name.to_lowercase().contains(&needle)
+                    || instance.folder.to_lowercase().contains(&needle)
             })
-            .filter(|instance| match self.filter {
-                Filter::All => true,
-                Filter::Open => self.granted(instance) != Options::default(),
-                Filter::Exposed => matches!(instance.guard, prism::Guard::Exposed(_)),
-            })
+            .filter(|instance| self.matches_filter(instance, self.filter))
             .collect()
     }
 
     /// Keeps the page on an instance the list shows.
     fn follow(&mut self) {
         let visible = self.visible();
-        if !visible.iter().any(|instance| Some(&instance.folder) == self.selected.as_ref())
-            && let Some(first) = visible.first()
-        {
-            self.selected = Some(first.folder.clone());
+        if !visible.iter().any(|instance| Some(&instance.folder) == self.selected.as_ref()) {
+            self.selected = visible.first().map(|instance| instance.folder.clone());
+            if self.selected.is_none() {
+                self.page_open = false;
+            }
             self.change_bar = None;
             self.animate();
         }
@@ -595,13 +605,20 @@ impl App {
         self.focus = self.opener.take();
     }
 
-    /// The keyboard map of DESIGN.md §9.
+    /// Global shortcuts and navigation within the visible controls.
     fn key(&mut self, key: Key, modifiers: Modifiers, captured: bool) {
         if modifiers.command() {
             match key.as_ref() {
                 Key::Character("+" | "=") => return self.update(Message::Zoom(1)),
                 Key::Character("-") => return self.update(Message::Zoom(-1)),
                 Key::Character("0") => return self.update(Message::Zoom(0)),
+                Key::Character("z") if self.dialog.is_none() && self.focus != Some(Message::FocusSearch) => {
+                    return self.update(Message::UndoPermission);
+                }
+                Key::Character("f") if self.dialog.is_none() && !self.prism.instances.is_empty() => {
+                    self.page_open = false;
+                    return self.set_focus(Some(Message::FocusSearch));
+                }
                 _ => {}
             }
         }
@@ -630,6 +647,7 @@ impl App {
                     self.close();
                 } else {
                     self.search.clear();
+                    self.follow();
                     if self.focus == Some(Message::FocusSearch) {
                         self.set_focus(None);
                     }
@@ -648,9 +666,6 @@ impl App {
                 if let Some(target) = target.filter(|target| *target != Message::FocusSearch) {
                     self.update(target);
                 }
-            }
-            Key::Character("f") if modifiers.command() && targets.iter().any(|(t, _)| *t == Message::FocusSearch) => {
-                self.set_focus(Some(Message::FocusSearch));
             }
             Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::ArrowRight))
                 if !captured =>
@@ -692,10 +707,13 @@ impl App {
         self.blocked = prism::blocked(&self.home, &self.proc);
         if self.changed_on_disk() {
             self.load();
+            self.change_bar = None;
+            self.failure = None;
         }
-        if self.selected().is_none() {
-            self.selected = self.prism.instances.first().map(|instance| instance.folder.clone());
+        if self.selected().is_some_and(|instance| !self.matches_filter(instance, self.filter)) {
+            self.filter = Filter::All;
         }
+        self.follow();
         self.animate();
     }
 
@@ -704,6 +722,9 @@ impl App {
             Message::Zoom(step) => self.zoom = if step == 0 { 10 } else { (self.zoom + step).clamp(7, 15) },
             Message::Back => self.page_open = false,
             Message::Select(folder) => {
+                if self.focus == Some(Message::FocusSearch) {
+                    self.set_focus(Some(Message::Select(folder.clone())));
+                }
                 if self.selected.as_ref() != Some(&folder) {
                     self.change_bar = None;
                 }
@@ -712,15 +733,22 @@ impl App {
                 self.animate();
             }
             Message::Toggle(index) => {
-                let Some(folder) = self.selected.clone() else {
+                let Some(instance) = self.selected() else { return };
+                if instance.flags.flags()[index] {
                     return;
-                };
-                let mut flags = self.settings(&folder).flags();
+                }
+                let mut flags = self.settings(&instance.folder).flags();
                 flags[index] = !flags[index];
-                let what = format!("{} {}", PERMISSIONS[index].short, if flags[index] { "opened" } else { "sealed" });
+                let what = format!("{} {}", PERMISSIONS[index].short, if flags[index] { "allowed" } else { "blocked" });
                 self.change(Options::new(flags[0], flags[1], flags[2]), what);
             }
             Message::Preset(options) => {
+                if self
+                    .selected()
+                    .is_none_or(|instance| options.or(instance.flags) != options || self.granted(instance) == options)
+                {
+                    return;
+                }
                 let name = PRESETS.iter().find(|preset| preset.1 == options).map_or("", |preset| preset.0);
                 self.change(options, format!("Switched to {name}"));
             }
@@ -742,8 +770,14 @@ impl App {
                 self.focus = Some(Message::FocusSearch);
                 self.follow();
             }
+            Message::ClearQuery => {
+                self.search.clear();
+                self.follow();
+                self.set_focus(Some(Message::FocusSearch));
+            }
             Message::ClearSearch => {
                 self.search.clear();
+                self.filter = Filter::All;
                 self.follow();
             }
             Message::Key(key, modifiers, captured) => self.key(key, modifiers, captured),
@@ -765,6 +799,7 @@ impl App {
             }
             Message::Confirm => self.confirm(),
             Message::Undo => self.undo(),
+            Message::Details => self.open(Dialog::Details),
             Message::ShowLast => {
                 if self.last.is_some() {
                     self.open(Dialog::Result { error: None });
@@ -855,7 +890,7 @@ fn main() -> iced::Result {
         .title("Prism Sandbox")
         .settings(settings())
         .window(window::Settings {
-            size: Size::new(1040.0, 720.0),
+            size: Size::new(1120.0, 760.0),
             min_size: Some(Size::new(480.0, 480.0)),
             // Matches prism-sandbox.desktop, so the desktop shows its name and icon.
             platform_specific: window::settings::PlatformSpecific {
@@ -1036,9 +1071,10 @@ mod tests {
         let cfg = root.path().join(".local/share/PrismLauncher/instances/ATM10/instance.cfg");
         fs::write(&cfg, "[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand=mangohud\n").unwrap();
         app.update(Message::Refresh);
-        assert!(!try_click(&mut app, "Network"));
+        // The post-setup preview is visible, but cannot grant access.
+        click(&mut app, "Network");
+        assert_eq!(app.selected_granted(), Options::default());
         assert!(!try_click(&mut app, "Locked down"));
-        assert!(!try_click(&mut app, "Sealed"));
         assert!(fs::metadata(&app.config_path).is_err());
     }
 
@@ -1189,6 +1225,7 @@ mod tests {
         press(&mut app, Key::Named(Named::Enter), Modifiers::empty());
         assert!(matches!(app.dialog, Some(Dialog::Result { .. })));
         assert_eq!(app.last.as_ref().unwrap().changed(), 2);
+        assert_eq!(app.focus, Some(Message::CloseDialog));
         // Esc closes it and gives focus back to the button that opened it.
         press(&mut app, Key::Named(Named::Escape), Modifiers::empty());
         assert!(app.dialog.is_none());
@@ -1217,7 +1254,7 @@ mod tests {
         app.update(Message::Refresh);
         app.update(Message::Select("ATM10".into()));
 
-        let mut page = iced_test::Simulator::with_size(settings(), (480.0, 720.0), app.view());
+        let mut page = iced_test::Simulator::with_size(settings(), (480.0, 1200.0), app.view());
         assert!(page.click("Disable sandboxing…").is_ok());
         assert!(page.click("1 of 2 not sandboxed").is_err());
         assert!(page.click("Review 2 changes…").is_err());
@@ -1351,8 +1388,41 @@ mod tests {
         app.update(Message::Search("all the".into()));
         assert_eq!(app.selected.as_deref(), Some("ATM10"));
         app.update(Message::Search("nothing like this".into()));
+        assert!(app.selected().is_none());
+        assert!(!try_click(&mut app, "Network"));
         assert!(try_click(&mut app, "Clear search and filter"));
         assert_eq!(app.search, "");
+    }
+
+    #[test]
+    fn online_filter_uses_effective_access_and_keeps_the_edited_pack_in_view() {
+        let (root, mut app) = setup(None);
+        for (folder, command) in
+            [("private", "mangohud".into()), ("server", format!("{} --online", app.prism.wrapper.display()))]
+        {
+            fs::create_dir(prism_file(&root, &format!("instances/{folder}"))).unwrap();
+            fs::write(
+                prism_file(&root, &format!("instances/{folder}/instance.cfg")),
+                format!("OverrideCommands=true\nWrapperCommand={command}\n"),
+            )
+            .unwrap();
+        }
+        app.update(Message::Refresh);
+        app.set("private".into(), Options::new(false, true, false));
+        click(&mut app, "Online");
+        assert_eq!(app.visible().iter().map(|i| i.folder.as_str()).collect::<Vec<_>>(), ["server"]);
+        click(&mut app, "Locked down");
+        assert!(app.selected_granted().online);
+        assert!(app.change_bar.is_none());
+        click(&mut app, "All");
+        click(&mut app, "All the Mods 10");
+        click(&mut app, "Network");
+        click(&mut app, "Online");
+        click(&mut app, "Network");
+        assert_eq!(app.selected.as_deref(), Some("ATM10"));
+        assert_eq!(app.filter, Filter::All);
+        press(&mut app, Key::Character("z".into()), Modifiers::CTRL);
+        assert!(app.selected_granted().online);
     }
 
     #[test]
@@ -1361,6 +1431,7 @@ mod tests {
                          "gone": {"keep_saves": true, "online": true, "audio": true}}"#;
         let (_root, mut app) = setup(Some(config));
         assert_eq!(app.unused(), ["gone"]);
+        click(&mut app, "Details");
         click(&mut app, "Remove unused entries…");
         assert!(matches!(app.dialog, Some(Dialog::RemoveUnused)));
         assert_eq!(app.focus, Some(Message::CloseDialog));
@@ -1373,6 +1444,7 @@ mod tests {
         let (_root, mut app) = setup(Some(r#"{"ATM10": {"keep_saves": true, "online": false, "audio": false}}"#));
         click(&mut app, "Multiplayer");
         assert!(app.change_bar.as_ref().unwrap().text.starts_with("Switched to Multiplayer for All the Mods 10."));
+        click(&mut app, "Multiplayer");
         click(&mut app, "Undo");
         assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": false, "audio": false}}));
         assert!(!try_click(&mut app, "Undo"));

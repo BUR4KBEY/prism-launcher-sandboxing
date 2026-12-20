@@ -93,17 +93,27 @@ whole setup.
 
 ![The settings app with eight instances, one of them not sandboxed](docs/settings-app.png)
 
-Every instance starts sealed: offline, silent, nothing kept. Pick a preset or
-open one thing at a time. Each switch saves at once and takes effect at that
-instance's next launch; the line at the bottom says what changed and offers
-**Undo**. The ring next to each instance is its seal: a mint arc is sealed, an
-amber arc that has lifted out of the ring is open, and a broken red ring means
-the instance launches without the sandbox at all. A badge in the list marks an
-instance with something to fix.
+Use **Online** to find sandboxed packs configured to reach the network, or
+**No sandbox** to find those running without protection. Search by name or
+folder. Each pack’s landscape repeats in the editor so you can tell which
+one you’re changing. The line below its name lists its permissions.
+
+Choose a play profile or change individual permissions. **Locked down**
+starts offline, silent and with temporary worlds. Game and mod settings
+still persist. **Singleplayer** keeps worlds and enables sound and microphone
+access. **Multiplayer** also allows network access, including local services.
+Switching off **Keep worlds** doesn’t delete existing worlds. They’re hidden
+until you turn it back on.
+
+Changes save immediately and take effect at the next launch. Use **Undo**
+or **Ctrl+Z** before changing another setting or selecting another pack.
+A lock means Prism’s launch command grants that permission. Choose **Move
+into the app…** to review moving it to the settings file.
 
 The app reads Prism's own files to tell which instance runs the sandbox. An
-instance that doesn't shows no switches, only what that means and **Sandbox
-this instance…**. To turn it off for just one instance, choose **Disable
+instance that doesn't shows what mods can reach now and previews the
+permissions it would have after **Sandbox this instance…**.
+To turn it off for just one instance, choose **Disable
 sandboxing…** on its page and confirm. Mods in that instance will have your
 full access at the next launch. The app keeps its permissions for when you
 turn sandboxing back on. The list still counts it as not sandboxed.
@@ -132,7 +142,7 @@ shows the file, the old and new value and what stops running:
   undoing them: it rewrites its files on exit. Permissions stay editable.
 
 The result lists what changed and offers **Undo**, which puts back the exact
-previous lines. "Last change to Prism" on an instance's page reopens it until
+previous lines. **Last change to Prism** in the library reopens it until
 the app quits:
 
 ![The result of the change, with Undo](docs/settings-app-result.png)
@@ -151,8 +161,8 @@ Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
 `$XDG_CONFIG_HOME/prism-sandbox/`), keyed by the instance's folder name. The
 wrapper reads that file on every launch. Renaming an instance's folder resets
 it to sealed; the instance's Details then offer to remove the entry left for
-the old name. If the file has anything the wrapper does not expect, the game
-does not start. The app shows the problem and does not change the file until
+the old name. If the file has anything the wrapper does not expect, sandboxed
+games do not start. The app shows the problem and does not change the file until
 you fix it by hand or reset it (it asks first and keeps the broken file
 beside the new one):
 
