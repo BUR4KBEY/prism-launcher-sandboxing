@@ -84,6 +84,7 @@ Nothing is written before step 3.
    | Install or update the sandbox script | Global | Missing, not executable, or differs from the app's copy |
    | Set Prism's default command | Global | It is not exactly the script path |
    | Set this instance's own command | One instance | "Override commands" is on and its command is another program or empty |
+   | Give this instance its own command | One instance | "Override commands" is off and Prism's default command is not the script |
    | Move this instance's flags into the app | One instance | Its command is the script plus flags |
 
    Each change knows its file, the old and new value, and its side effect in
@@ -97,6 +98,10 @@ Nothing is written before step 3.
    - If the script is missing, its change is ticked and locked whenever any
      command change is ticked.
    - The default-command change lists the instances it affects by name.
+   - "Give this instance its own command" and the default-command change are
+     alternatives for the same instance; ticking one unticks the other for
+     it. From the banner the default-command change is ticked. From an
+     instance's page its own command is ticked.
    - Unticked changes stay pending. They are not remembered as "ignored".
 
 3. **Confirm.** The primary button names the count ("Make 2 changes"). The
@@ -115,11 +120,19 @@ Kept from today: the one-time `.prism-sandbox.bak` copy beside each changed
 Prism file; refusing while Prism runs; refusing a home path that would need
 quoting; flags moved into the settings file before the command loses them.
 
-An instance without its own command cannot be sandboxed alone: the app never
-turns "override commands" on, because that would drop Prism's global
-pre-launch and post-exit commands for it. For such an instance the only fix is
-the default-command change, and the dialog says which other instances it
-changes too. [Keep]
+**[Target]** An instance without its own command can be sandboxed alone.
+"Give this instance its own command" turns "override commands" on in its
+`instance.cfg` and sets its command to the script. Turning it on makes Prism
+skip its global pre-launch and post-exit commands for that instance, so the
+app copies them into the instance's `PreLaunchCommand` and `PostExitCommand`.
+The review row says so in plain words and shows the copied commands; it also
+says that later edits to Prism's global commands will not reach this instance.
+Undo restores `OverrideCommands`, `WrapperCommand`, `PreLaunchCommand` and
+`PostExitCommand` as they were.
+
+**[Current]** The app never turns "override commands" on
+(`prism.rs:367`). For such an instance the only fix is the default-command
+change, which changes every instance without its own command.
 
 **[Current]** One button, "Apply to Prism", runs everything at once with no
 review and no undo. The result dialog appears after the files are written.
@@ -200,19 +213,19 @@ review and no undo. The result dialog appears after the files are written.
 6. **Regret.** "Undo" on the change bar (permissions) or in the result
    (Prism). Later: the `.prism-sandbox.bak` files, by hand.
 
-## 8. Decisions taken here
+## 8. Decisions
 
-Each picks the conservative option. Change them only with the owner's say.
+1 and 2 were confirmed by the owner. 3 is the owner's choice. 4 and 5 pick the
+conservative option. Change any of them only with the owner's say.
 
 1. Permissions keep saving at once, with Undo. Not staged behind a per-instance
-   Save button: it matches the current behaviour, tests and README, and adds
-   no "unsaved changes" state. The alternative is staged edits with Save and
-   Revert per instance.
+   Save button.
 2. Unticked changes are not remembered. An instance left unsandboxed on
-   purpose stays flagged red. The alternative is a per-instance "leave
-   unsandboxed" mark that silences the banner.
-3. The app never turns "override commands" on, so an instance on Prism's
-   default command can't be sandboxed alone.
+   purpose stays flagged red and counts in the banner. No "leave unsandboxed"
+   mark.
+3. An instance on Prism's default command can be sandboxed alone: the app
+   turns "override commands" on for it and copies Prism's global pre-launch
+   and post-exit commands into it (§4.2).
 4. No bulk edit and no default permissions for new instances. New instances
    are always sealed.
 5. An invalid settings file blocks changes to Prism too, as today.
