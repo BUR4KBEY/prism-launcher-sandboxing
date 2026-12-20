@@ -2,8 +2,8 @@
 //! Breakpoints follow DESIGN.md §6 and are decided here, from the window size.
 
 use iced::widget::{
-    Button, button, canvas, center, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable,
-    space, stack, text, text_input, tooltip,
+    button, canvas, center, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable, space, stack,
+    text, text_input, tooltip,
 };
 use iced::{Center, Color, Element, Fill, Padding, Shrink, Size, Theme};
 
@@ -14,7 +14,7 @@ use crate::theme::{
     S8, S12, S16, S24, S32, SEAL, SEAL_SMALL, SMALL_BADGE, SOFT, SWITCH, body, caption, display, heading, icon, mono,
     small, strong, title,
 };
-use crate::{ALWAYS_SEALED, App, Dialog, Filter, Message, Options, Origin, PERMISSIONS, PRESETS, blocked_text};
+use crate::{ALWAYS_SEALED, App, Dialog, Filter, Message, Options, Origin, PERMISSIONS, PRESETS, blocked_text, same};
 
 type Style = fn(&Theme, button::Status) -> button::Style;
 
@@ -30,18 +30,25 @@ fn glyph<'a>(glyph: char, size: f32) -> text::Text<'a> {
     text(glyph).font(theme::ICONS).size(size).line_height(1.0)
 }
 
-/// A button: optional 16 icon, then a verb and its object. 36 high.
-pub fn action<'a>(symbol: Option<char>, label: impl text::IntoFragment<'a>, style: Style) -> Button<'a, Message> {
-    let mut content = row![].spacing(S8).align_y(Center);
-    if let Some(symbol) = symbol {
-        content = content.push(glyph(symbol, ICON));
-    }
-    button(content.push(strong(label))).padding([S8, S16]).style(style)
+/// A button not on screen yet. `App::place` builds it where it goes, so the
+/// keyboard's focus order follows the layout.
+pub struct Act {
+    symbol: Option<char>,
+    label: String,
+    style: Style,
+    message: Option<Message>,
+    small: bool,
+}
+
+/// A button: optional 16 icon, then a verb and its object. 36 high. `None`
+/// disables it.
+fn act(symbol: Option<char>, label: impl Into<String>, style: Style, message: Option<Message>) -> Act {
+    Act { symbol, label: label.into(), style, message, small: false }
 }
 
 /// 28 high: Back, Undo and actions inside a row.
-pub fn small_action<'a>(symbol: Option<char>, label: impl text::IntoFragment<'a>, style: Style) -> Button<'a, Message> {
-    action(symbol, label, style).padding([S4, S12])
+fn small_act(symbol: Option<char>, label: impl Into<String>, style: Style, message: Option<Message>) -> Act {
+    Act { small: true, ..act(symbol, label, style, message) }
 }
 
 /// `text` cut to `max` characters with an ellipsis.
@@ -79,28 +86,6 @@ fn tip<'a>(content: impl Into<Element<'a, Message>>, full: String) -> Element<'a
     tooltip(content, container(small(full)).padding(S8).style(theme::tooltip), tooltip::Position::Bottom).into()
 }
 
-/// A segmented control. Each item: label, count, selected, message.
-/// Stacked when `stacked`, one row otherwise.
-fn segmented<'a>(items: Vec<(&'a str, Option<usize>, bool, Option<Message>)>, stacked: bool) -> Element<'a, Message> {
-    let segments = items.into_iter().map(|(label, count, selected, message)| {
-        let mut content = row![strong(label).wrapping(text::Wrapping::None)].spacing(S8).align_y(Center);
-        let mut chars = label.len();
-        if let Some(count) = count {
-            content = content.push(mono(count.to_string()).color(MUTED));
-            chars += 2 + count.to_string().len();
-        }
-        let width = if stacked { Fill } else { iced::Length::FillPortion(chars as u16 + 4) };
-        button(container(content).center_x(Fill))
-            .on_press_maybe(message)
-            .width(width)
-            .padding([S4, S4])
-            .style(theme::segment(selected))
-            .into()
-    });
-    let segments: Element<'a, Message> = if stacked { column(segments).into() } else { row(segments).into() };
-    container(segments).padding(1).style(theme::segments).into()
-}
-
 /// A switch, `amount` of the way to on.
 fn switch<'a>(amount: f32, enabled: bool) -> Element<'a, Message> {
     let inset = (SWITCH.1 - KNOB) / 2.0;
@@ -136,30 +121,88 @@ fn notice<'a>(color: Color, symbol: char, content: String) -> Element<'a, Messag
 }
 
 /// What the one banner says, by the priority in SPEC.md §6.
-struct Banner<'a> {
+struct Banner {
     color: Color,
     symbol: char,
     title: String,
     detail: String,
-    buttons: Vec<Button<'a, Message>>,
-}
-
-impl<'a> Banner<'a> {
-    /// Text and buttons side by side when `width` allows, else buttons under the text.
-    fn view(self, width: f32) -> Element<'a, Message> {
-        let text = column![heading(self.title), small(self.detail).color(SOFT)].spacing(S4).width(Fill);
-        let content: Element<'a, Message> = if width >= theme::BANNER_SPLIT {
-            let buttons = row(self.buttons.into_iter().map(Element::from)).spacing(S8).align_y(Center);
-            row![badge(self.color, self.symbol), text, buttons].spacing(S16).align_y(Center).into()
-        } else {
-            let buttons = column(self.buttons.into_iter().map(|button| button.width(Fill).into())).spacing(S8);
-            column![row![badge(self.color, self.symbol), text].spacing(S12), buttons].spacing(S12).into()
-        };
-        container(content).padding(S16).width(Fill).style(theme::banner(self.color)).into()
-    }
+    buttons: Vec<Act>,
 }
 
 impl App {
+    /// Builds `act` and makes it reachable from the keyboard.
+    fn place(&self, act: Act, fill: bool) -> Element<'_, Message> {
+        let mut content = row![].spacing(S8).align_y(Center);
+        if let Some(symbol) = act.symbol {
+            content = content.push(glyph(symbol, ICON));
+        }
+        let primary = std::ptr::fn_addr_eq(act.style, theme::primary as Style);
+        let focused = self.focusable(&act.message, primary);
+        button(content.push(strong(act.label)))
+            .padding(if act.small { [S4, S12] } else { [S8, S16] })
+            .style(theme::ring(act.style, focused))
+            .on_press_maybe(act.message)
+            .width(if fill { Fill } else { Shrink })
+            .into()
+    }
+
+    /// Registers a control for Tab, Enter and Space, in layout order, and says
+    /// whether it has keyboard focus. Disabled controls (`None`) are skipped.
+    fn focusable(&self, message: &Option<Message>, primary: bool) -> bool {
+        let Some(message) = message else {
+            return false;
+        };
+        self.targets.borrow_mut().push((message.clone(), primary));
+        self.focus.as_ref().is_some_and(|focus| same(message, focus))
+    }
+
+    /// Text and buttons side by side when `width` allows, else buttons under the text.
+    fn banner_view(&self, banner: Banner, width: f32) -> Element<'_, Message> {
+        let text = column![heading(banner.title), small(banner.detail).color(SOFT)].spacing(S4).width(Fill);
+        let wide = width >= theme::BANNER_SPLIT;
+        let buttons = banner.buttons.into_iter().map(|act| self.place(act, !wide));
+        let content: Element<'_, Message> = if wide {
+            row![badge(banner.color, banner.symbol), text, row(buttons).spacing(S8).align_y(Center)]
+                .spacing(S16)
+                .align_y(Center)
+                .into()
+        } else {
+            column![row![badge(banner.color, banner.symbol), text].spacing(S12), column(buttons).spacing(S8)]
+                .spacing(S12)
+                .into()
+        };
+        container(content).padding(S16).width(Fill).style(theme::banner(banner.color)).into()
+    }
+
+    /// A segmented control. Each item: label, count, selected, message.
+    /// Stacked when `stacked`, one row otherwise.
+    fn segmented<'a>(
+        &'a self,
+        items: Vec<(&'a str, Option<usize>, bool, Option<Message>)>,
+        stacked: bool,
+    ) -> Element<'a, Message> {
+        let segments: Vec<Element<'a, Message>> = items
+            .into_iter()
+            .map(|(label, count, selected, message)| {
+                let mut content = row![strong(label).wrapping(text::Wrapping::None)].spacing(S8).align_y(Center);
+                if let Some(count) = count {
+                    content = content.push(mono(count.to_string()).color(MUTED));
+                }
+                // Room in proportion to the label, so a long one isn't cut while short ones idle.
+                let width = if stacked { Fill } else { iced::Length::FillPortion(label.len() as u16 + 4) };
+                let focused = self.focusable(&message, false);
+                button(container(content).center_x(Fill))
+                    .on_press_maybe(message)
+                    .width(width)
+                    .padding([S4, S4])
+                    .style(theme::ring(theme::segment(selected), focused))
+                    .into()
+            })
+            .collect();
+        let segments: Element<'a, Message> = if stacked { column(segments).into() } else { row(segments).into() };
+        container(segments).padding(1).style(theme::segments).into()
+    }
+
     fn tilde(&self, path: &std::path::Path) -> String {
         match path.strip_prefix(&self.home) {
             Ok(rest) => format!("~/{}", rest.display()),
@@ -177,6 +220,8 @@ impl App {
     }
 
     fn frame(&self, size: Size) -> Element<'_, Message> {
+        // Layout can run more than once per frame; the last run is what's on screen.
+        self.targets.borrow_mut().clear();
         let mode = match size.width {
             width if width >= theme::WIDE => Mode::Wide,
             width if width >= theme::MEDIUM => Mode::Medium,
@@ -197,8 +242,10 @@ impl App {
         };
         let base = container(base).width(Fill).height(Fill).style(theme::window);
         match &self.dialog {
-            Some(result) => {
-                let scrim = center(opaque(self.dialog(result, size))).style(theme::scrim);
+            Some(dialog) => {
+                // Focus stays inside the dialog.
+                self.targets.borrow_mut().clear();
+                let scrim = center(opaque(self.dialog(dialog, size))).style(theme::scrim);
                 stack![base, opaque(mouse_area(scrim).on_press(Message::CloseDialog))].into()
             }
             None => base.into(),
@@ -230,13 +277,14 @@ impl App {
         if mode == Mode::Narrow
             && let Some(banner) = self.banner()
         {
-            pane = pane.push(banner.view(inner));
+            pane = pane.push(self.banner_view(banner, inner));
         }
         if instances.is_empty() {
             return container(pane).width(width).height(Fill).padding(S16).style(theme::list_pane).into();
         }
 
         let search = text_input("Search instances", &self.search)
+            .id(crate::SEARCH)
             .on_input(Message::Search)
             .icon(theme::search_icon())
             .padding([S8, S12])
@@ -245,7 +293,9 @@ impl App {
 
         let is_open = |instance: &&Instance| self.granted(instance) != Options::default();
         let is_exposed = |instance: &&Instance| matches!(instance.guard, Guard::Exposed(_));
-        let filters = segmented(
+        // The search box draws its own focus.
+        self.focusable(&Some(Message::FocusSearch), false);
+        let filters = self.segmented(
             [
                 (Filter::All, "All", instances.len()),
                 (Filter::Open, "Open", instances.iter().filter(is_open).count()),
@@ -308,12 +358,14 @@ impl App {
             if let Some((color, symbol)) = marker {
                 content = content.push(small_badge(color, symbol));
             }
+            let select = Some(Message::Select(instance.folder.clone()));
+            let focused = self.focusable(&select, false);
             let row = button(container(content).height(Fill).align_y(Center))
-                .on_press(Message::Select(instance.folder.clone()))
+                .on_press_maybe(select)
                 .width(Fill)
                 .height(LIST_ROW)
                 .padding([0.0, S12])
-                .style(theme::list_row(selected));
+                .style(theme::ring(theme::list_row(selected), focused));
             list = list.push(tip(row, instance.name.clone()));
         }
         if shown == 0 {
@@ -334,12 +386,13 @@ impl App {
         let mut pinned = column![].spacing(S16).max_width(theme::CONTENT_MAX);
         let back = mode == Mode::Narrow && !self.prism.instances.is_empty();
         if back {
-            pinned = pinned.push(small_action(Some(theme::BACK), "Back", theme::quiet).on_press(Message::Back));
+            pinned =
+                pinned.push(self.place(small_act(Some(theme::BACK), "Back", theme::quiet, Some(Message::Back)), false));
         }
         let banner = self.banner();
         let has_pinned = back || banner.is_some();
         if let Some(banner) = banner {
-            pinned = pinned.push(banner.view(inner));
+            pinned = pinned.push(self.banner_view(banner, inner));
         }
         let pinned =
             container(pinned).padding(Padding { bottom: if has_pinned { S16 } else { 0.0 }, ..Padding::new(pad) });
@@ -359,7 +412,10 @@ impl App {
                 .align_y(Center);
             if bar.undo.is_some() {
                 line =
-                    line.push(small_action(Some(theme::UNDO), "Undo", theme::quiet).on_press(Message::UndoPermission));
+                    line.push(self.place(
+                        small_act(Some(theme::UNDO), "Undo", theme::quiet, Some(Message::UndoPermission)),
+                        false,
+                    ));
             }
             pane = pane.push(
                 container(container(line).max_width(theme::CONTENT_MAX)).padding([S8, pad]).style(theme::change_bar),
@@ -369,8 +425,8 @@ impl App {
     }
 
     /// "Review 3 changes…", or the reason it can't be pressed.
-    fn review_button(&self, label: String, origin: Origin, style: Style) -> Button<'_, Message> {
-        action(None, label, style).on_press_maybe(self.blocked.is_none().then_some(Message::Review(origin)))
+    fn review_button(&self, label: String, origin: Origin, style: Style) -> Act {
+        act(None, label, style, self.blocked.is_none().then_some(Message::Review(origin)))
     }
 
     /// The sentence under a disabled Prism button.
@@ -379,7 +435,7 @@ impl App {
     }
 
     /// The one banner, by priority. None when everything is fine.
-    fn banner(&self) -> Option<Banner<'_>> {
+    fn banner(&self) -> Option<Banner> {
         let prism = &self.prism;
         let (total, exposed) = (prism.instances.len(), prism.exposed());
         let wrapper = self.tilde(&prism.wrapper);
@@ -408,7 +464,7 @@ impl App {
                     "{} Nothing is changed until it is fixed. Edit it by hand, or move it aside to start again with everything sealed.",
                     self.short(problem)
                 ),
-                vec![action(None, "Move it aside", theme::secondary).on_press(Message::MoveAside)],
+                vec![act(None, "Move it aside", theme::secondary, Some(Message::MoveAside))],
             )
         } else if let Some(failure) = &self.failure {
             banner(
@@ -419,7 +475,7 @@ impl App {
                     "{} The switches show what the settings file still says. Fix the problem, then try again.",
                     self.short(&failure.error)
                 ),
-                vec![action(None, "Try again", theme::secondary).on_press(Message::Retry)],
+                vec![act(None, "Try again", theme::secondary, Some(Message::Retry))],
             )
         } else if let Some(Blocked::Path(why)) = &self.blocked {
             let title = "This home folder's path can't go into Prism's settings".to_owned();
@@ -494,7 +550,8 @@ impl App {
             card = card.push(small(format!("Once sandboxed: {}.", stored.join(", "))).color(SOFT));
             if !self.plan.for_instance(&instance.folder).is_empty() && self.prism.configured {
                 let origin = Origin::Instance(instance.folder.clone());
-                card = card.push(self.review_button("Sandbox this instance…".to_owned(), origin, theme::secondary));
+                let button = self.review_button("Sandbox this instance…".to_owned(), origin, theme::secondary);
+                card = card.push(self.place(button, false));
                 if let Some(reason) = self.blocked_reason() {
                     card = card.push(notice(MUTED, theme::LOCK, reason));
                 }
@@ -562,7 +619,7 @@ impl App {
                 row![
                     icon(theme::INFO, ICON_SMALL, MUTED),
                     small(text).color(SOFT).width(Fill),
-                    small_action(None, "Show", theme::quiet).on_press(Message::ShowLast)
+                    self.place(small_act(None, "Show", theme::quiet, Some(Message::ShowLast)), false)
                 ]
                 .spacing(S8)
                 .align_y(Center)
@@ -578,10 +635,8 @@ impl App {
                 row![icon(CAUTION, ICON_SMALL, AMBER), small(text).color(SOFT).width(Fill)].spacing(S8).align_y(Center);
             if !self.plan.changes.is_empty() {
                 let origin = if instance.own { Origin::Instance(instance.folder.clone()) } else { Origin::All };
-                line = line.push(
-                    small_action(None, "Move into the app…", theme::quiet)
-                        .on_press_maybe(self.blocked.is_none().then_some(Message::Review(origin))),
-                );
+                let message = self.blocked.is_none().then_some(Message::Review(origin));
+                line = line.push(self.place(small_act(None, "Move into the app…", theme::quiet, message), false));
             }
             notices.push(line.into());
             if let Some(reason) = self.blocked_reason() {
@@ -602,7 +657,7 @@ impl App {
             return page.push(self.blocked(instance)).push(self.details(instance, width)).into();
         }
 
-        let presets = segmented(
+        let presets = self.segmented(
             PRESETS
                 .iter()
                 .map(|(name, _, _, options)| (*name, None, granted == *options, Some(Message::Preset(*options))))
@@ -662,11 +717,13 @@ impl App {
         } else {
             column![row![badge, space::horizontal(), switch].align_y(Center), words].spacing(S12).into()
         };
+        let message = (!forced).then_some(Message::Toggle(index));
+        let focused = self.focusable(&message, false);
         button(content)
-            .on_press_maybe((!forced).then_some(Message::Toggle(index)))
+            .on_press_maybe(message)
             .width(Fill)
             .padding(S16)
-            .style(theme::permission_row)
+            .style(theme::ring(theme::permission_row, focused))
             .into()
     }
 
@@ -719,11 +776,12 @@ impl App {
 
     /// A dialog frame: pinned header and buttons, a body that scrolls, sized to the window.
     fn frame_dialog<'a>(
+        &'a self,
         color: Color,
         symbol: char,
         heading_text: String,
         content: Element<'a, Message>,
-        buttons: Vec<Button<'a, Message>>,
+        buttons: Vec<Act>,
         window: Size,
     ) -> Element<'a, Message> {
         let width = theme::DIALOG_MAX.min(window.width - 2.0 * S16);
@@ -732,9 +790,11 @@ impl App {
             row![icon(symbol, ICON_HEADER, color), title(heading_text).width(Fill)].spacing(S12).align_y(Center);
         let narrow = width - 2.0 * S24 < 2.0 * theme::TEXT_MIN;
         let buttons: Element<'a, Message> = if narrow {
-            column(buttons.into_iter().rev().map(|button| button.width(Fill).into())).spacing(S8).into()
+            // Primary on top when stacked; focus order still follows the list.
+            let placed: Vec<_> = buttons.into_iter().map(|act| self.place(act, true)).collect();
+            column(placed.into_iter().rev()).spacing(S8).into()
         } else {
-            row![space::horizontal()].extend(buttons.into_iter().map(Element::from)).spacing(S8).into()
+            row![space::horizontal()].extend(buttons.into_iter().map(|act| self.place(act, false))).spacing(S8).into()
         };
         // Header, buttons and padding are pinned; the body gets what is left.
         let pinned =
@@ -777,12 +837,13 @@ impl App {
             let on = ticked.contains(&change.id);
             let locked = plan.locked(&change.id, ticked);
             let id = change.id.clone();
+            let focused = self.focusable(&(!locked).then(|| Message::Pick(change.id.clone(), !on)), false);
             let tick = checkbox(on)
                 .label(change.title.as_str())
                 .on_toggle_maybe((!locked).then(|| move |on| Message::Pick(id.clone(), on)))
                 .text_size(theme::BODY_SIZE)
                 .spacing(S12)
-                .style(theme::tick)
+                .style(theme::tick(focused))
                 .width(Fill);
             let file = self.tilde(&change.file);
             let mut facts = column![tip(mono(middle(&file, mono_fits(width - S32))).color(MUTED), file)].spacing(S4);
@@ -814,14 +875,14 @@ impl App {
         if let Some(reason) = self.blocked_reason() {
             list = list.push(notice(AMBER, CAUTION, reason));
         }
-        Self::frame_dialog(
+        self.frame_dialog(
             MINT,
             theme::SHIELD,
             "Review changes to Prism".to_owned(),
             list.into(),
             vec![
-                action(None, "Cancel", theme::secondary).on_press(Message::CloseDialog),
-                action(None, label, theme::primary).on_press_maybe(ready.then_some(Message::Confirm)),
+                act(None, "Cancel", theme::secondary, Some(Message::CloseDialog)),
+                act(None, label, theme::primary, ready.then_some(Message::Confirm)),
             ],
             window,
         )
@@ -874,12 +935,9 @@ impl App {
         }
         let mut buttons = Vec::new();
         if !report.undo.is_empty() {
-            buttons.push(
-                action(Some(theme::UNDO), "Undo", theme::quiet)
-                    .on_press_maybe(self.blocked.is_none().then_some(Message::Undo)),
-            );
+            buttons.push(act(Some(theme::UNDO), "Undo", theme::quiet, self.blocked.is_none().then_some(Message::Undo)));
         }
-        buttons.push(action(None, "Done", theme::secondary).on_press(Message::CloseDialog));
-        Self::frame_dialog(color, symbol, heading_text, list.into(), buttons, window)
+        buttons.push(act(None, "Done", theme::secondary, Some(Message::CloseDialog)));
+        self.frame_dialog(color, symbol, heading_text, list.into(), buttons, window)
     }
 }

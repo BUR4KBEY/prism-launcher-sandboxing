@@ -36,7 +36,9 @@ Rules:
   always moves toward safe. The focus ring is mint too.
 - Tinted surface (banner, pill, badge): fill = the state colour at 12% alpha,
   border = the state colour at 35% alpha. No other alpha values.
-- Flat fills only. No gradients. Only dialogs cast a shadow.
+- Flat fills only. No gradients, no shadows: a dialog stands apart by the
+  scrim and its tinted border. (A shadow left stale patches under the
+  software renderer.)
 - Scrim behind a dialog: `INK` at 72% alpha.
 - State is never shown by colour alone. A word or an icon shape goes with it.
 
@@ -95,7 +97,8 @@ focus, disabled, and selected where it applies.
 
 - **Hover**: fill one step up (`CARD` → `RAISED`; mint + 12% white).
 - **Pressed**: fill one step down from default. Not the same as hover.
-- **Focus**: 2px mint ring, 2px outside the control. Shown for keyboard focus.
+- **Focus**: the control's border turns 2px mint, so focus never moves the layout.
+  Shown for keyboard focus; a mouse press hides it.
 - **Disabled**: `DISABLED` text, `CARD` fill, `LINE` border, 40% opacity on
   any state colour inside it, no hover. The reason is written beside it. A
   disabled control never keeps a "selected" or "on" highlight at full strength.

@@ -7,13 +7,16 @@ mod theme;
 mod view;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::{env, fs};
 
 use iced::animation::Easing;
-use iced::{Animation, Size, Subscription, event, window};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::{Id, operation};
+use iced::{Animation, Size, Subscription, Task, event, mouse, window};
 use serde::{Deserialize, Serialize};
 
 use prism::{Blocked, ChangeId, Instance, Plan, Prism, Report};
@@ -113,7 +116,10 @@ enum Filter {
     Exposed,
 }
 
-#[derive(Clone, Debug)]
+/// The search box, the one control iced focuses by itself.
+const SEARCH: &str = "search";
+
+#[derive(Clone, Debug, PartialEq)]
 enum Message {
     Select(String),
     Toggle(usize),
@@ -141,10 +147,25 @@ enum Message {
     /// Save the change that failed to save.
     Retry,
     Frame(Instant),
+    /// A key went down. `true` if a widget used it, like the search box typing a space.
+    Key(Key, Modifiers, bool),
+    /// Keyboard focus moves to the search box.
+    FocusSearch,
+    /// A mouse button went down: keyboard focus is no longer shown.
+    Pointer,
+}
+
+/// Whether two focus targets are the same control. A checkbox's message
+/// flips with its state, so only its change counts.
+fn same(a: &Message, b: &Message) -> bool {
+    match (a, b) {
+        (Message::Pick(a, _), Message::Pick(b, _)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Where the review was opened from, which decides what starts ticked.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Origin {
     /// The banner: everything pending.
     All,
@@ -209,6 +230,15 @@ struct App {
     /// The last confirmed run, with its Undo, until the next one or until the app quits.
     last: Option<Report>,
     change_bar: Option<ChangeBar>,
+    /// The control with keyboard focus, named by the message it sends.
+    focus: Option<Message>,
+    /// The control that opened the dialog, which gets focus back when it closes.
+    opener: Option<Message>,
+    /// The focusable controls on screen, in layout order, and whether each is
+    /// a primary button. Filled by the view.
+    targets: RefCell<Vec<(Message, bool)>>,
+    /// Focus (`true`) or leave (`false`) the search box after this update.
+    search_focus: Option<bool>,
     /// One per permission, for the selected instance. They drive the switches and the seal.
     switches: [Animation<bool>; 3],
     now: Instant,
@@ -236,6 +266,10 @@ impl App {
             dialog: None,
             last: None,
             change_bar: None,
+            focus: None,
+            opener: None,
+            targets: RefCell::new(Vec::new()),
+            search_focus: None,
             switches: [false; 3].map(Animation::new),
             now: Instant::now(),
         };
@@ -373,7 +407,7 @@ impl App {
             Origin::Instance(folder) => plan.for_instance(&folder),
             Origin::Script => plan.script(),
         };
-        self.dialog = Some(Dialog::Review { plan, ticked, error: None });
+        self.open(Dialog::Review { plan, ticked, error: None });
     }
 
     /// Makes the ticked changes: settings file first, then Prism's files.
@@ -429,6 +463,104 @@ impl App {
         self.refresh();
     }
 
+    fn set_focus(&mut self, focus: Option<Message>) {
+        self.search_focus = Some(focus == Some(Message::FocusSearch));
+        self.focus = focus;
+    }
+
+    fn open(&mut self, dialog: Dialog) {
+        if self.dialog.is_none() {
+            self.opener = self.focus.take();
+        }
+        self.dialog = Some(dialog);
+    }
+
+    fn close(&mut self) {
+        self.dialog = None;
+        self.focus = self.opener.take();
+    }
+
+    /// The keyboard map of DESIGN.md §9.
+    fn key(&mut self, key: Key, modifiers: Modifiers, captured: bool) {
+        let targets = self.targets.borrow().clone();
+        let position = self.focus.as_ref().and_then(|focus| targets.iter().position(|(target, _)| same(target, focus)));
+        // The neighbours of the focused control that are of its own kind, like list rows.
+        let step = |forward: bool, kind: fn(&Message) -> bool| {
+            let index = position?;
+            kind(&targets[index].0).then_some(())?;
+            let mut others = targets.iter().enumerate().filter(|(_, (target, _))| kind(target)).map(|(at, _)| at);
+            if forward { others.find(|at| *at > index) } else { others.filter(|at| *at < index).last() }
+        };
+        match key.as_ref() {
+            Key::Named(Named::Tab) if !targets.is_empty() => {
+                let count = targets.len();
+                let next = match (position, modifiers.shift()) {
+                    (Some(at), false) => (at + 1) % count,
+                    (Some(at), true) => (at + count - 1) % count,
+                    (None, false) => 0,
+                    (None, true) => count - 1,
+                };
+                self.set_focus(Some(targets[next].0.clone()));
+            }
+            Key::Named(Named::Escape) => {
+                if self.dialog.is_some() {
+                    self.close();
+                } else {
+                    self.search.clear();
+                    if self.focus == Some(Message::FocusSearch) {
+                        self.set_focus(None);
+                    }
+                }
+            }
+            Key::Named(Named::Enter | Named::Space) if !captured => {
+                let space = key == Key::Named(Named::Space);
+                let target = match position {
+                    Some(at) => Some(targets[at].0.clone()),
+                    // Enter with nothing focused runs the dialog's primary button.
+                    None if !space && self.dialog.is_some() => {
+                        targets.iter().find(|(_, primary)| *primary).map(|(target, _)| target.clone())
+                    }
+                    None => None,
+                };
+                if let Some(target) = target.filter(|target| *target != Message::FocusSearch) {
+                    self.update(target);
+                }
+            }
+            Key::Character("f") if modifiers.command() && targets.iter().any(|(t, _)| *t == Message::FocusSearch) => {
+                self.set_focus(Some(Message::FocusSearch));
+            }
+            Key::Named(arrow @ (Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::ArrowRight))
+                if !captured =>
+            {
+                let forward = matches!(arrow, Named::ArrowDown | Named::ArrowRight);
+                let rows = |target: &Message| matches!(target, Message::Select(_));
+                let filters = |target: &Message| matches!(target, Message::Filter(_));
+                let presets = |target: &Message| matches!(target, Message::Preset(_));
+                if matches!(arrow, Named::ArrowUp | Named::ArrowDown) {
+                    // Moving in the list also selects, as it costs nothing.
+                    if let Some(at) = step(forward, rows) {
+                        self.set_focus(Some(targets[at].0.clone()));
+                        self.update(targets[at].0.clone());
+                    }
+                } else if let Some(at) = step(forward, filters).or_else(|| step(forward, presets)) {
+                    self.set_focus(Some(targets[at].0.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `update` for the runtime: also moves the search box's own focus.
+    fn run(&mut self, message: Message) -> Task<Message> {
+        self.update(message);
+        match self.search_focus.take() {
+            Some(true) => operation::focus(Id::new(SEARCH)),
+            // Focusing nothing takes focus away from the search box.
+            Some(false) => operation::focus(Id::new("nothing")),
+            None => Task::none(),
+        }
+    }
+
     fn refresh(&mut self) {
         self.prism = Prism::read(&self.home);
         self.plan = prism::plan(&self.home);
@@ -479,7 +611,17 @@ impl App {
                     self.set(folder, options);
                 }
             }
-            Message::Search(search) => self.search = search,
+            Message::Search(search) => {
+                self.search = search;
+                self.focus = Some(Message::FocusSearch);
+            }
+            Message::Key(key, modifiers, captured) => self.key(key, modifiers, captured),
+            Message::FocusSearch => self.set_focus(Some(Message::FocusSearch)),
+            Message::Pointer => {
+                if self.dialog.is_none() {
+                    self.focus = None;
+                }
+            }
             Message::Filter(filter) => self.filter = filter,
             Message::Review(origin) => self.review(origin),
             Message::Pick(id, on) => {
@@ -491,10 +633,10 @@ impl App {
             Message::Undo => self.undo(),
             Message::ShowLast => {
                 if self.last.is_some() {
-                    self.dialog = Some(Dialog::Result { error: None });
+                    self.open(Dialog::Result { error: None });
                 }
             }
-            Message::CloseDialog => self.dialog = None,
+            Message::CloseDialog => self.close(),
             Message::Refresh => self.refresh(),
             Message::MoveAside => {
                 // Kept, not deleted: it may hold choices the user wants to copy back.
@@ -509,8 +651,13 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let focus = event::listen_with(|event, _, _| {
-            matches!(event, iced::Event::Window(window::Event::Focused)).then_some(Message::Refresh)
+        let focus = event::listen_with(|event, status, _| match event {
+            iced::Event::Window(window::Event::Focused) => Some(Message::Refresh),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                Some(Message::Key(key, modifiers, status == event::Status::Captured))
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::Pointer),
+            _ => None,
         });
         if self.switches.iter().any(|switch| switch.is_animating(self.now)) {
             Subscription::batch([focus, window::frames().map(Message::Frame)])
@@ -547,7 +694,7 @@ fn main() -> iced::Result {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
-    iced::application(move || App::new(&home, &config_home), App::update, App::view)
+    iced::application(move || App::new(&home, &config_home), App::run, App::view)
         .title("Prism Sandbox")
         .settings(settings())
         .window(window::Settings {
@@ -808,6 +955,63 @@ mod tests {
         app.update(Message::Refresh);
         click(&mut app, "Network");
         assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
+    }
+
+    fn press(app: &mut App, key: Key, modifiers: Modifiers) {
+        // Laying out the view lists what can take focus.
+        drop(simulator(app.view()));
+        app.update(Message::Key(key, modifiers, false));
+    }
+
+    fn tab_to(app: &mut App, target: &Message) {
+        for _ in 0..30 {
+            if app.focus.as_ref() == Some(target) {
+                return;
+            }
+            press(app, Key::Named(Named::Tab), Modifiers::empty());
+        }
+        panic!("Tab never reached {target:?}");
+    }
+
+    #[test]
+    fn the_keyboard_reaches_every_control_and_dialogs_close_with_esc() {
+        let (root, mut app) = setup(None);
+        fs::write(prism_file(&root, "prismlauncher.cfg"), "[General]\n").unwrap();
+        fs::create_dir(prism_file(&root, "instances/beta")).unwrap();
+        fs::write(prism_file(&root, "instances/beta/instance.cfg"), "[General]\nname=Beta\n").unwrap();
+        app.update(Message::Refresh);
+
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty());
+        assert_eq!(app.focus, Some(Message::FocusSearch));
+        press(&mut app, Key::Named(Named::Tab), Modifiers::SHIFT);
+        press(&mut app, Key::Named(Named::Tab), Modifiers::empty());
+        assert_eq!(app.focus, Some(Message::FocusSearch));
+        app.update(Message::Search("zzz".into()));
+        press(&mut app, Key::Named(Named::Escape), Modifiers::empty());
+        assert_eq!((app.search.as_str(), &app.focus), ("", &None));
+        press(&mut app, Key::Character("f".into()), Modifiers::CTRL);
+        assert_eq!(app.focus, Some(Message::FocusSearch));
+
+        // Arrows move through the list and select; a space the search box typed is not a press.
+        tab_to(&mut app, &Message::Select("ATM10".into()));
+        press(&mut app, Key::Named(Named::ArrowDown), Modifiers::empty());
+        assert_eq!(app.selected.as_deref(), Some("beta"));
+        app.update(Message::Key(Key::Named(Named::Space), Modifiers::empty(), true));
+        assert!(app.dialog.is_none());
+
+        // Enter opens the review; with nothing focused in it, Enter runs the primary button.
+        let review = Message::Review(Origin::All);
+        tab_to(&mut app, &review);
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty());
+        assert!(matches!(app.dialog, Some(Dialog::Review { .. })));
+        assert_eq!(app.focus, None);
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty());
+        assert!(matches!(app.dialog, Some(Dialog::Result { .. })));
+        assert_eq!(app.last.as_ref().unwrap().changed(), 2);
+        // Esc closes it and gives focus back to the button that opened it.
+        press(&mut app, Key::Named(Named::Escape), Modifiers::empty());
+        assert!(app.dialog.is_none());
+        assert_eq!(app.focus, Some(review));
     }
 
     #[test]
