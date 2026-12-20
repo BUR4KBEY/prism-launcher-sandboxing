@@ -53,6 +53,8 @@ pub struct Instance {
     pub hooks: bool,
     /// "Override commands" is on: the instance runs its own command.
     pub own: bool,
+    /// Its `instance.cfg` exists but can't be read, so nothing is known about it.
+    pub unreadable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,8 +98,24 @@ impl Prism {
         match fs::read_dir(root.join("instances")) {
             Ok(entries) => instances.extend(entries.flatten().filter_map(|entry| {
                 // Instances are folders with an instance.cfg.
-                let cfg = fs::read_to_string(entry.path().join("instance.cfg")).ok()?;
                 let folder = entry.file_name().into_string().ok()?;
+                let cfg = match fs::read_to_string(entry.path().join("instance.cfg")) {
+                    Ok(cfg) => cfg,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+                    // Listed, so it is not silently left out of what is unprotected.
+                    Err(err) => {
+                        return Some(Instance {
+                            meta: String::new(),
+                            name: folder.clone(),
+                            guard: Guard::Exposed(format!("Its instance.cfg can't be read: {err}.")),
+                            folder,
+                            flags: Options::default(),
+                            hooks: false,
+                            own: false,
+                            unreadable: true,
+                        });
+                    }
+                };
                 let own = value(&cfg, OVERRIDE) == "true";
                 let (wrap, whose) = if own {
                     (classify(&value(&cfg, KEY), &command), "This instance's own command")
@@ -113,17 +131,61 @@ impl Prism {
                 };
                 let name = Some(value(&cfg, "name")).filter(|name| !name.is_empty()).unwrap_or_else(|| folder.clone());
                 let hooks = own && [PRE, POST].iter().any(|key| !value(&cfg, key).is_empty());
-                Some(Instance { meta: pack_meta(&entry.path()), folder, name, guard, flags, hooks, own })
+                Some(Instance {
+                    meta: pack_meta(&entry.path()),
+                    folder,
+                    name,
+                    guard,
+                    flags,
+                    hooks,
+                    own,
+                    unreadable: false,
+                })
             })),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => error = Some(format!("Cannot read {}: {err}", root.join("instances").display())),
         }
-        instances.sort_by_key(|instance| instance.name.to_lowercase());
+        instances.sort_by(|a, b| natural(&a.name, &b.name));
         Prism { wrapper, installed, global, configured, instances, error }
     }
 
     pub fn exposed(&self) -> usize {
         self.instances.iter().filter(|instance| matches!(instance.guard, Guard::Exposed(_))).count()
+    }
+}
+
+/// Compares names as people read them: case aside, and "Pack 2" before "Pack 10".
+pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                        digits.push(digit);
+                    }
+                    digits
+                };
+                let (x, y) = (number(&mut a), number(&mut b));
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+                if order.is_ne() {
+                    return order;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let order = x.to_lowercase().cmp(y.to_lowercase());
+                if order.is_ne() {
+                    return order;
+                }
+                a.next();
+                b.next();
+            }
+        }
     }
 }
 
@@ -443,6 +505,7 @@ pub fn plan(home: &Path) -> Plan {
             lines: vec![(KEY, Some(format!("{KEY}={command}")))],
         };
         match (&instance.guard, instance.own) {
+            _ if instance.unreadable => {}
             (Guard::Exposed(_), true) => {
                 let effect = if own_command.is_empty() {
                     String::new()
@@ -920,6 +983,22 @@ mod tests {
         fs::create_dir(home.path().join("proc/4242")).unwrap();
         fs::write(home.path().join("proc/4242/comm"), "prismlauncher\n").unwrap();
         assert_eq!(blocked(home.path(), &home.path().join("proc")), Some(Blocked::Running));
+    }
+
+    #[test]
+    fn names_sort_naturally_and_an_unreadable_instance_is_listed() {
+        let mut names = ["pack 10", "Pack 2", "pack 1", "Alpha", "pack 02b"];
+        names.sort_by(|a, b| natural(a, b));
+        assert_eq!(names, ["Alpha", "pack 1", "Pack 2", "pack 02b", "pack 10"]);
+
+        let home = home(GLOBAL, &[("ok", "[General]\nname=Ok\n")]);
+        // A folder where instance.cfg should be a file: reading it fails.
+        fs::create_dir_all(home.path().join(".local/share/PrismLauncher/instances/broken/instance.cfg")).unwrap();
+        let status = Prism::read(home.path());
+        let broken = status.instances.iter().find(|instance| instance.folder == "broken").unwrap();
+        assert!(broken.unreadable && matches!(&broken.guard, Guard::Exposed(why) if why.contains("can't be read")));
+        assert_eq!(status.exposed(), 2);
+        assert!(plan(home.path()).get(&ChangeId::Adopt("broken".into())).is_none());
     }
 
     #[test]

@@ -92,10 +92,10 @@ const PERMISSIONS: [Permission; 3] = [
     },
 ];
 
-const PRESETS: [(&str, char, &str, Options); 3] = [
-    ("Locked down", theme::LOCK, "Offline, silent, nothing kept", Options::new(false, false, false)),
-    ("Singleplayer", theme::USER, "Worlds and sound", Options::new(true, false, true)),
-    ("Multiplayer", theme::USERS, "Worlds, sound and network", Options::new(true, true, true)),
+const PRESETS: [(&str, Options); 3] = [
+    ("Locked down", Options::new(false, false, false)),
+    ("Singleplayer", Options::new(true, false, true)),
+    ("Multiplayer", Options::new(true, true, true)),
 ];
 
 /// Never reachable, whatever the switches say.
@@ -143,7 +143,16 @@ enum Message {
     CloseDialog,
     /// The window got focus: Prism or an editor may have changed the files.
     Refresh,
-    MoveAside,
+    /// Ask before resetting the broken settings file.
+    AskReset,
+    /// Move the broken settings file aside and start with everything sealed.
+    Reset,
+    /// Put the settings file's path on the clipboard.
+    CopyPath,
+    /// Ask before removing settings for folders that no longer exist.
+    AskRemoveUnused,
+    RemoveUnused,
+    ClearSearch,
     /// Save the change that failed to save.
     Retry,
     Frame(Instant),
@@ -185,6 +194,10 @@ enum Dialog {
     Result {
         error: Option<String>,
     },
+    /// Confirm resetting the broken settings file.
+    Reset,
+    /// Confirm removing settings for folders that no longer exist.
+    RemoveUnused,
 }
 
 /// The line under the page after a permission saved by itself.
@@ -239,6 +252,8 @@ struct App {
     targets: RefCell<Vec<(Message, bool)>>,
     /// Focus (`true`) or leave (`false`) the search box after this update.
     search_focus: Option<bool>,
+    /// Text to put on the clipboard after this update.
+    copy: Option<String>,
     /// One per permission, for the selected instance. They drive the switches and the seal.
     switches: [Animation<bool>; 3],
     now: Instant,
@@ -270,11 +285,19 @@ impl App {
             opener: None,
             targets: RefCell::new(Vec::new()),
             search_focus: None,
+            copy: None,
             switches: [false; 3].map(Animation::new),
             now: Instant::now(),
         };
         app.load();
         app.blocked = prism::blocked(home, &app.proc);
+        // Start where there is something to fix.
+        let fix = app.prism.instances.iter().find(|instance| {
+            matches!(instance.guard, prism::Guard::Exposed(_)) || !app.plan.for_instance(&instance.folder).is_empty()
+        });
+        if let Some(instance) = fix {
+            app.selected = Some(instance.folder.clone());
+        }
         app.switches = app.selected_granted().flags().map(|on| Animation::new(on).quick().easing(Easing::EaseOutCubic));
         app
     }
@@ -472,7 +495,71 @@ impl App {
         if self.dialog.is_none() {
             self.opener = self.focus.take();
         }
+        // A confirm for something that removes data starts on Cancel.
+        if matches!(dialog, Dialog::Reset | Dialog::RemoveUnused) {
+            self.focus = Some(Message::CloseDialog);
+        }
         self.dialog = Some(dialog);
+    }
+
+    /// The instances the search and the filter let through, in list order.
+    fn visible(&self) -> Vec<&Instance> {
+        let needle = self.search.to_lowercase();
+        self.prism
+            .instances
+            .iter()
+            .filter(|instance| {
+                instance.name.to_lowercase().contains(&needle) || instance.folder.to_lowercase().contains(&needle)
+            })
+            .filter(|instance| match self.filter {
+                Filter::All => true,
+                Filter::Open => self.granted(instance) != Options::default(),
+                Filter::Exposed => matches!(instance.guard, prism::Guard::Exposed(_)),
+            })
+            .collect()
+    }
+
+    /// Keeps the page on an instance the list shows.
+    fn follow(&mut self) {
+        let visible = self.visible();
+        if !visible.iter().any(|instance| Some(&instance.folder) == self.selected.as_ref())
+            && let Some(first) = visible.first()
+        {
+            self.selected = Some(first.folder.clone());
+            self.change_bar = None;
+            self.animate();
+        }
+    }
+
+    /// Settings kept for instance folders that no longer exist.
+    fn unused(&self) -> Vec<String> {
+        if self.prism.error.is_some() {
+            // The list may be incomplete, so nothing counts as unused.
+            return Vec::new();
+        }
+        let folders: Vec<&str> = self.prism.instances.iter().map(|instance| instance.folder.as_str()).collect();
+        self.config.keys().filter(|folder| !folders.contains(&folder.as_str())).cloned().collect()
+    }
+
+    /// Moves the broken settings file aside, under a name that never replaces an older one.
+    fn reset(&mut self) {
+        let seconds =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let name = format!("json.broken-{}", timestamp(seconds));
+        let backup = (1..)
+            .map(|n| self.config_path.with_extension(if n == 1 { name.clone() } else { format!("{name}-{n}") }))
+            .find(|path| !path.exists())
+            .expect("some name is free");
+        // Kept, not deleted: it may hold choices the user wants to copy back.
+        self.notice = match fs::rename(&self.config_path, &backup) {
+            Ok(()) => Some(format!(
+                "The settings file was reset. The broken one is kept as {}.",
+                backup.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(err) => Some(format!("Could not move {}: {err}", self.config_path.display())),
+        };
+        self.load();
+        self.animate();
     }
 
     fn close(&mut self) {
@@ -489,7 +576,7 @@ impl App {
             let index = position?;
             kind(&targets[index].0).then_some(())?;
             let mut others = targets.iter().enumerate().filter(|(_, (target, _))| kind(target)).map(|(at, _)| at);
-            if forward { others.find(|at| *at > index) } else { others.filter(|at| *at < index).last() }
+            if forward { others.find(|at| *at > index) } else { others.rfind(|at| *at < index) }
         };
         match key.as_ref() {
             Key::Named(Named::Tab) if !targets.is_empty() => {
@@ -553,12 +640,14 @@ impl App {
     /// `update` for the runtime: also moves the search box's own focus.
     fn run(&mut self, message: Message) -> Task<Message> {
         self.update(message);
-        match self.search_focus.take() {
+        let copy = self.copy.take().map_or_else(Task::none, iced::clipboard::write);
+        let focus = match self.search_focus.take() {
             Some(true) => operation::focus(Id::new(SEARCH)),
             // Focusing nothing takes focus away from the search box.
             Some(false) => operation::focus(Id::new("nothing")),
             None => Task::none(),
-        }
+        };
+        Task::batch([copy, focus])
     }
 
     fn refresh(&mut self) {
@@ -595,7 +684,7 @@ impl App {
                 self.change(Options::new(flags[0], flags[1], flags[2]), what);
             }
             Message::Preset(options) => {
-                let name = PRESETS.iter().find(|preset| preset.3 == options).map_or("", |preset| preset.0);
+                let name = PRESETS.iter().find(|preset| preset.1 == options).map_or("", |preset| preset.0);
                 self.change(options, format!("Switched to {name}"));
             }
             Message::UndoPermission => {
@@ -614,6 +703,11 @@ impl App {
             Message::Search(search) => {
                 self.search = search;
                 self.focus = Some(Message::FocusSearch);
+                self.follow();
+            }
+            Message::ClearSearch => {
+                self.search.clear();
+                self.follow();
             }
             Message::Key(key, modifiers, captured) => self.key(key, modifiers, captured),
             Message::FocusSearch => self.set_focus(Some(Message::FocusSearch)),
@@ -622,7 +716,10 @@ impl App {
                     self.focus = None;
                 }
             }
-            Message::Filter(filter) => self.filter = filter,
+            Message::Filter(filter) => {
+                self.filter = filter;
+                self.follow();
+            }
             Message::Review(origin) => self.review(origin),
             Message::Pick(id, on) => {
                 if let Some(Dialog::Review { plan, ticked, .. }) = &mut self.dialog {
@@ -638,13 +735,22 @@ impl App {
             }
             Message::CloseDialog => self.close(),
             Message::Refresh => self.refresh(),
-            Message::MoveAside => {
-                // Kept, not deleted: it may hold choices the user wants to copy back.
-                self.notice = fs::rename(&self.config_path, self.config_path.with_extension("json.broken"))
-                    .err()
-                    .map(|err| format!("Could not move {}: {err}", self.config_path.display()));
-                self.load();
-                self.animate();
+            Message::AskReset => self.open(Dialog::Reset),
+            Message::Reset => {
+                self.close();
+                self.reset();
+            }
+            Message::CopyPath => self.copy = Some(self.config_path.display().to_string()),
+            Message::AskRemoveUnused => self.open(Dialog::RemoveUnused),
+            Message::RemoveUnused => {
+                self.close();
+                let mut config = self.config.clone();
+                for folder in self.unused() {
+                    config.remove(&folder);
+                }
+                if let Err(Some(error)) = self.commit(config) {
+                    self.notice = Some(error);
+                }
             }
             Message::Frame(now) => self.now = now,
         }
@@ -665,6 +771,22 @@ impl App {
             focus
         }
     }
+}
+
+/// `seconds` since 1970 as "20261220-143005", in UTC.
+fn timestamp(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days to a civil date, after Howard Hinnant's `civil_from_days`.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
 /// Why changes to Prism can't be made, in a sentence for a disabled button.
@@ -741,7 +863,8 @@ mod tests {
     }
 
     fn try_click(app: &mut App, label: &str) -> bool {
-        let mut ui = simulator(app.view());
+        // Tall, so controls at the bottom of a page are on screen.
+        let mut ui = iced_test::Simulator::with_size(settings(), (1024.0, 2000.0), app.view());
         if ui.click(label).is_err() {
             return false;
         }
@@ -790,8 +913,26 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(fs::read_to_string(&app.config_path).unwrap(), raw);
 
-        click(&mut app, "Move it aside");
-        assert_eq!(fs::read_to_string(app.config_path.with_extension("json.broken")).unwrap(), raw);
+        // Reset asks first, and the confirm starts on Cancel.
+        click(&mut app, "Reset settings file…");
+        assert!(matches!(app.dialog, Some(Dialog::Reset)));
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty());
+        assert!(app.dialog.is_none() && app.locked.is_some());
+        click(&mut app, "Reset settings file…");
+        click(&mut app, "Reset settings file");
+        let dir = app.config_path.parent().unwrap().to_owned();
+        let backups = || {
+            let mut names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("instances.json.broken-"))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(backups().len(), 1);
+        assert_eq!(fs::read_to_string(dir.join(&backups()[0])).unwrap(), raw);
         click(&mut app, "Network");
         assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
     }
@@ -1012,6 +1153,58 @@ mod tests {
         press(&mut app, Key::Named(Named::Escape), Modifiers::empty());
         assert!(app.dialog.is_none());
         assert_eq!(app.focus, Some(review));
+    }
+
+    #[test]
+    fn a_second_reset_keeps_the_first_backup() {
+        let (_root, mut app) = setup(Some("broken"));
+        app.update(Message::Reset);
+        fs::write(&app.config_path, "broken again").unwrap();
+        app.update(Message::Refresh);
+        app.update(Message::Reset);
+        let dir = app.config_path.parent().unwrap();
+        let kept: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("instances.json.broken-"))
+            .map(|entry| fs::read_to_string(entry.path()).unwrap())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(timestamp(1_766_246_400 + 3_723), "20251220-170203");
+    }
+
+    #[test]
+    fn selection_starts_on_something_to_fix_and_follows_the_search() {
+        let (root, _) = setup(None);
+        for (folder, name) in [("b", "Pack 10"), ("c", "Pack 2")] {
+            fs::create_dir(prism_file(&root, &format!("instances/{folder}"))).unwrap();
+            let cfg = format!("[General]\nname={name}\nOverrideCommands=true\nWrapperCommand=mangohud\n");
+            fs::write(prism_file(&root, &format!("instances/{folder}/instance.cfg")), cfg).unwrap();
+        }
+        let mut app = App::new(root.path(), root.path());
+        // Natural order: Pack 2 before Pack 10, and it is the first one not sandboxed.
+        let names: Vec<_> = app.prism.instances.iter().map(|instance| instance.name.as_str()).collect();
+        assert_eq!(names, ["All the Mods 10", "Pack 2", "Pack 10"]);
+        assert_eq!(app.selected.as_deref(), Some("c"));
+
+        app.update(Message::Search("all the".into()));
+        assert_eq!(app.selected.as_deref(), Some("ATM10"));
+        app.update(Message::Search("nothing like this".into()));
+        assert!(try_click(&mut app, "Clear search and filter"));
+        assert_eq!(app.search, "");
+    }
+
+    #[test]
+    fn unused_entries_are_counted_and_removed_after_a_confirm() {
+        let config = r#"{"ATM10": {"keep_saves": true, "online": false, "audio": false},
+                         "gone": {"keep_saves": true, "online": true, "audio": true}}"#;
+        let (_root, mut app) = setup(Some(config));
+        assert_eq!(app.unused(), ["gone"]);
+        click(&mut app, "Remove unused entries…");
+        assert!(matches!(app.dialog, Some(Dialog::RemoveUnused)));
+        assert_eq!(app.focus, Some(Message::CloseDialog));
+        click(&mut app, "Remove unused entries");
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": false, "audio": false}}));
     }
 
     #[test]

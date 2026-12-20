@@ -290,6 +290,14 @@ impl App {
             .padding([S8, S12])
             .size(theme::BODY_SIZE)
             .style(theme::input);
+        // A clear button inside the box while it has text.
+        let search: Element<'_, Message> = if self.search.is_empty() {
+            search.into()
+        } else {
+            let clear =
+                button(glyph(theme::CLOSE, ICON)).on_press(Message::ClearSearch).padding(S4).style(theme::quiet);
+            stack![search, container(clear).align_right(Fill).center_y(Fill).padding([0.0, S8])].into()
+        };
 
         let is_open = |instance: &&Instance| self.granted(instance) != Options::default();
         let is_exposed = |instance: &&Instance| matches!(instance.guard, Guard::Exposed(_));
@@ -307,27 +315,17 @@ impl App {
             inner < theme::LIST_WIDE - 2.0 * S16,
         );
 
-        let needle = self.search.to_lowercase();
+        let visible = self.visible();
         let mut list = column![].spacing(S4);
-        let mut shown = 0;
-        for instance in instances.iter().filter(|instance| {
-            let matches =
-                instance.name.to_lowercase().contains(&needle) || instance.folder.to_lowercase().contains(&needle);
-            matches
-                && match self.filter {
-                    Filter::All => true,
-                    Filter::Open => is_open(instance),
-                    Filter::Exposed => is_exposed(instance),
-                }
-        }) {
-            shown += 1;
+        for instance in &visible {
             let granted = self.granted(instance);
             // A broken settings file stops every launch, so it outranks the sandbox state.
-            let sandboxed = !is_exposed(&instance) && self.locked.is_none();
+            let sandboxed = !is_exposed(instance) && self.locked.is_none();
             let open: Vec<_> =
                 PERMISSIONS.iter().zip(granted.flags()).filter(|(_, on)| *on).map(|(p, _)| p.short).collect();
             let (status, color) = match (sandboxed, open.is_empty()) {
                 (false, _) if self.locked.is_some() => ("Won't start".to_owned(), RED),
+                (false, _) if instance.unreadable => ("Can't be read".to_owned(), RED),
                 (false, _) => ("Not sandboxed".to_owned(), RED),
                 (true, true) => ("Sealed".to_owned(), MINT),
                 (true, false) => (format!("{} open", open.join(" + ")), AMBER),
@@ -368,8 +366,10 @@ impl App {
                 .style(theme::ring(theme::list_row(selected), focused));
             list = list.push(tip(row, instance.name.clone()));
         }
-        if shown == 0 {
-            list = list.push(container(small("Nothing matches.").color(MUTED)).padding([S12, S12]));
+        if visible.is_empty() {
+            let clear =
+                self.place(small_act(None, "Clear search and filter", theme::quiet, Some(Message::ClearSearch)), false);
+            list = list.push(column![small("Nothing matches.").color(MUTED), clear].spacing(S8).padding([S12, S12]));
         }
 
         let pane = pane
@@ -461,10 +461,13 @@ impl App {
                 theme::BROKEN_FILE,
                 "The settings file is broken, so no instance will start".to_owned(),
                 format!(
-                    "{} Nothing is changed until it is fixed. Edit it by hand, or move it aside to start again with everything sealed.",
+                    "{}. Fix it by hand (this window checks again when you come back), or reset it.",
                     self.short(problem)
                 ),
-                vec![act(None, "Move it aside", theme::secondary, Some(Message::MoveAside))],
+                vec![
+                    act(None, "Reset settings file…", theme::danger, Some(Message::AskReset)),
+                    act(Some(theme::COPY), "Copy path", theme::quiet, Some(Message::CopyPath)),
+                ],
             )
         } else if let Some(failure) = &self.failure {
             banner(
@@ -528,6 +531,10 @@ impl App {
             (Some(_), _) => (
                 "Won't start",
                 "The settings file is broken, so the sandbox refuses to launch any instance. Fix the file to see and change what this instance may do.".to_owned(),
+            ),
+            (None, Guard::Exposed(why)) if instance.unreadable => (
+                "Can't be read",
+                format!("{} Prism may still launch it, without the sandbox. Check the file's permissions.", self.short(why)),
             ),
             (None, Guard::Exposed(why)) => (
                 "Not sandboxed",
@@ -660,7 +667,7 @@ impl App {
         let presets = self.segmented(
             PRESETS
                 .iter()
-                .map(|(name, _, _, options)| (*name, None, granted == *options, Some(Message::Preset(*options))))
+                .map(|(name, options)| (*name, None, granted == *options, Some(Message::Preset(*options))))
                 .collect(),
             width < theme::PRESETS_SPLIT,
         );
@@ -743,15 +750,35 @@ impl App {
             let shown = middle(&value, mono_fits(width - label_width));
             row![small(label).color(MUTED).width(label_width), tip(mono(shown).color(SOFT), value)].into()
         };
-        column![
+        let details = column![
             caption("Details").color(MUTED),
             line("Settings file", self.tilde(&self.config_path)),
             line("Sandbox script", self.tilde(&self.prism.wrapper)),
             line("Folder", format!("instances/{}", instance.folder)),
             row![small("Command").color(MUTED).width(label_width), small(command).color(SOFT).width(Fill)],
         ]
-        .spacing(S4)
-        .into()
+        .spacing(S4);
+        let unused = self.unused().len();
+        if unused == 0 || self.locked.is_some() {
+            return details.into();
+        }
+        let text = match unused {
+            1 => "1 entry in the settings file is for a folder that no longer exists.".to_owned(),
+            n => format!("{n} entries in the settings file are for folders that no longer exist."),
+        };
+        details
+            .push(
+                row![
+                    small(text).color(SOFT).width(Fill),
+                    self.place(
+                        small_act(None, "Remove unused entries…", theme::danger, Some(Message::AskRemoveUnused)),
+                        false
+                    )
+                ]
+                .spacing(S8)
+                .align_y(Center),
+            )
+            .into()
     }
 
     fn empty(&self) -> Element<'_, Message> {
@@ -813,6 +840,47 @@ impl App {
         match dialog {
             Dialog::Review { plan, ticked, error } => self.review_dialog(plan, ticked, error, window),
             Dialog::Result { error } => self.result_dialog(error.as_deref(), window),
+            Dialog::Reset => self.frame_dialog(
+                RED,
+                CAUTION,
+                "Reset the settings file?".to_owned(),
+                body(format!(
+                    "Every instance becomes sealed: offline, silent, nothing kept. Worlds that persist today become disposable at their next launch. The broken file is kept beside the new one as {}.broken-<date>, so you can copy choices back by hand.",
+                    self.tilde(&self.config_path)
+                ))
+                .color(theme::SOFT)
+                .into(),
+                vec![
+                    act(None, "Cancel", theme::secondary, Some(Message::CloseDialog)),
+                    act(None, "Reset settings file", theme::danger, Some(Message::Reset)),
+                ],
+                window,
+            ),
+            Dialog::RemoveUnused => {
+                let unused = self.unused();
+                self.frame_dialog(
+                    AMBER,
+                    CAUTION,
+                    "Remove unused entries?".to_owned(),
+                    column![
+                        body(format!(
+                            "The settings file has {} entries for instance folders that no longer exist: {}.",
+                            unused.len(),
+                            unused.join(", ")
+                        ))
+                        .color(SOFT),
+                        small("If one of them was renamed, its permissions are lost: the renamed instance starts sealed.")
+                            .color(SOFT),
+                    ]
+                    .spacing(S8)
+                    .into(),
+                    vec![
+                        act(None, "Cancel", theme::secondary, Some(Message::CloseDialog)),
+                        act(None, "Remove unused entries", theme::danger, Some(Message::RemoveUnused)),
+                    ],
+                    window,
+                )
+            }
         }
     }
 
@@ -840,7 +908,7 @@ impl App {
             let focused = self.focusable(&(!locked).then(|| Message::Pick(change.id.clone(), !on)), false);
             let tick = checkbox(on)
                 .label(change.title.as_str())
-                .on_toggle_maybe((!locked).then(|| move |on| Message::Pick(id.clone(), on)))
+                .on_toggle_maybe((!locked).then_some(move |on| Message::Pick(id.clone(), on)))
                 .text_size(theme::BODY_SIZE)
                 .spacing(S12)
                 .style(theme::tick(focused))

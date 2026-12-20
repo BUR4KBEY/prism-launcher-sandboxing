@@ -63,7 +63,6 @@ pub const R_DIALOG: f32 = 20.0;
 pub const R_PILL: f32 = 999.0;
 
 pub const BUTTON: f32 = 36.0;
-pub const SMALL_BUTTON: f32 = 28.0;
 pub const LIST_ROW: f32 = 52.0;
 pub const SWITCH: (f32, f32) = (44.0, 24.0);
 pub const KNOB: f32 = 18.0;
@@ -97,7 +96,6 @@ pub const SHIELD: char = '\u{e158}';
 pub const SHIELD_CHECK: char = '\u{e1ff}';
 pub const SHIELD_OFF: char = '\u{e15a}';
 pub const LOCK: char = '\u{e10b}';
-pub const LOCK_OPEN: char = '\u{e10c}';
 pub const SAVES: char = '\u{e0ed}';
 pub const NETWORK: char = '\u{e0e8}';
 pub const AUDIO: char = '\u{e1ab}';
@@ -105,18 +103,13 @@ pub const SEARCH: char = '\u{e151}';
 pub const CHECK: char = '\u{e06c}';
 pub const CLOSE: char = '\u{e1b2}';
 pub const CAUTION: char = '\u{e193}';
-pub const USER: char = '\u{e19f}';
-pub const USERS: char = '\u{e1a4}';
 pub const DONE: char = '\u{e226}';
 pub const FAILED: char = '\u{e084}';
-pub const ARROW: char = '\u{e049}';
 pub const BACK: char = '\u{e048}';
 pub const BROKEN_FILE: char = '\u{e319}';
 pub const UNDO: char = '\u{e2a1}';
 pub const COPY: char = '\u{e09e}';
 pub const INFO: char = '\u{e0f9}';
-pub const EXPAND: char = '\u{e06f}';
-pub const COLLAPSE: char = '\u{e06d}';
 /// In the order of the three permissions.
 pub const PERMISSION_GLYPHS: [char; 3] = [SAVES, NETWORK, AUDIO];
 
