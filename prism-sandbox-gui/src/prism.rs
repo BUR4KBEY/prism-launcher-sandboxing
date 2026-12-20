@@ -97,7 +97,11 @@ impl Prism {
         let mut instances = Vec::new();
         match fs::read_dir(root.join("instances")) {
             Ok(entries) => instances.extend(entries.flatten().filter_map(|entry| {
-                // Instances are folders with an instance.cfg.
+                // Instances are folders with an instance.cfg. Prism keeps files
+                // such as instgroups.json beside them.
+                if !entry.path().is_dir() {
+                    return None;
+                }
                 let folder = entry.file_name().into_string().ok()?;
                 let cfg = match fs::read_to_string(entry.path().join("instance.cfg")) {
                     Ok(cfg) => cfg,
@@ -994,9 +998,12 @@ mod tests {
         let home = home(GLOBAL, &[("ok", "[General]\nname=Ok\n")]);
         // A folder where instance.cfg should be a file: reading it fails.
         fs::create_dir_all(home.path().join(".local/share/PrismLauncher/instances/broken/instance.cfg")).unwrap();
+        // Prism's own files in the instances folder are not instances.
+        fs::write(home.path().join(".local/share/PrismLauncher/instances/instgroups.json"), "{}").unwrap();
         let status = Prism::read(home.path());
         let broken = status.instances.iter().find(|instance| instance.folder == "broken").unwrap();
         assert!(broken.unreadable && matches!(&broken.guard, Guard::Exposed(why) if why.contains("can't be read")));
+        assert!(status.instances.iter().all(|instance| instance.folder != "instgroups.json"));
         assert_eq!(status.exposed(), 2);
         assert!(plan(home.path()).get(&ChangeId::Adopt("broken".into())).is_none());
     }
