@@ -270,6 +270,15 @@ pub fn segments(_: &Theme) -> container::Style {
     container::Style { border: outline(EDGE, R_CONTROL), ..Default::default() }
 }
 
+/// The line at the bottom of the content pane after a change saved by itself.
+pub fn change_bar(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(PANEL.into()),
+        border: Border { color: LINE, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
 pub fn tooltip(_: &Theme) -> container::Style {
     container::Style {
         background: Some(RAISED.into()),

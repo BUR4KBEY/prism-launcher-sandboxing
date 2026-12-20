@@ -16,7 +16,7 @@ use iced::animation::Easing;
 use iced::{Animation, Size, Subscription, event, window};
 use serde::{Deserialize, Serialize};
 
-use prism::{Instance, Outcome, Prism, Refusal, Step};
+use prism::{Blocked, ChangeId, Instance, Plan, Prism, Report};
 
 // The wrapper accepts exactly these keys with boolean values and refuses to
 // launch on anything else.
@@ -46,7 +46,6 @@ impl Options {
 struct Permission {
     title: &'static str,
     short: &'static str,
-    flag: &'static str,
     glyph: char,
     sealed: &'static str,
     open: &'static str,
@@ -59,9 +58,8 @@ struct Permission {
 
 const PERMISSIONS: [Permission; 3] = [
     Permission {
-        title: "Keep saves",
+        title: "Saves",
         short: "Saves",
-        flag: "--keep-saves",
         glyph: theme::SAVES,
         sealed: "Worlds are disposable. Each launch starts empty.",
         open: "The saves folder is writable and survives exit.",
@@ -72,7 +70,6 @@ const PERMISSIONS: [Permission; 3] = [
     Permission {
         title: "Network",
         short: "Network",
-        flag: "--online",
         glyph: theme::NETWORK,
         sealed: "No network at all. Singleplayer only.",
         open: "Shares your network, for multiplayer.",
@@ -83,7 +80,6 @@ const PERMISSIONS: [Permission; 3] = [
     Permission {
         title: "Audio",
         short: "Audio",
-        flag: "--audio",
         glyph: theme::AUDIO,
         sealed: "Silent. No sound device, no audio socket.",
         open: "Sound plays through PulseAudio.",
@@ -126,14 +122,55 @@ enum Message {
     Filter(Filter),
     /// Narrow windows: from an instance's page back to the list.
     Back,
-    Apply,
+    /// Open the review of changes to Prism, ticked for where it was opened from.
+    Review(Origin),
+    /// Tick or untick a change in the review.
+    Pick(ChangeId, bool),
+    /// Make the ticked changes.
+    Confirm,
+    /// Put back what the last confirmed run changed.
+    Undo,
+    /// Reopen the last result.
+    ShowLast,
+    /// Restore the permissions the last switch or preset replaced.
+    UndoPermission,
     CloseDialog,
     /// The window got focus: Prism or an editor may have changed the files.
     Refresh,
     MoveAside,
     /// Save the change that failed to save.
     Retry,
-    Tick(Instant),
+    Frame(Instant),
+}
+
+/// Where the review was opened from, which decides what starts ticked.
+#[derive(Clone, Debug)]
+enum Origin {
+    /// The banner: everything pending.
+    All,
+    /// An instance's page: that instance's changes.
+    Instance(String),
+    /// The script banner: the script alone.
+    Script,
+}
+
+enum Dialog {
+    Review {
+        plan: Plan,
+        ticked: Vec<ChangeId>,
+        error: Option<String>,
+    },
+    /// Shows `App::last`.
+    Result {
+        error: Option<String>,
+    },
+}
+
+/// The line under the page after a permission saved by itself.
+struct ChangeBar {
+    text: String,
+    /// The instance and its three values before the change, while Undo is possible.
+    undo: Option<(String, Options)>,
 }
 
 /// A permission change that could not be written. The screen still shows the old value.
@@ -164,7 +201,14 @@ struct App {
     filter: Filter,
     /// In a narrow window, the selected instance's page is shown instead of the list.
     page_open: bool,
-    dialog: Option<Result<Vec<Step>, Refusal>>,
+    /// Pending changes to Prism, worked out on every refresh.
+    plan: Plan,
+    /// Why changes to Prism can't be made now.
+    blocked: Option<Blocked>,
+    dialog: Option<Dialog>,
+    /// The last confirmed run, with its Undo, until the next one or until the app quits.
+    last: Option<Report>,
+    change_bar: Option<ChangeBar>,
     /// One per permission, for the selected instance. They drive the switches and the seal.
     switches: [Animation<bool>; 3],
     now: Instant,
@@ -187,11 +231,16 @@ impl App {
             search: String::new(),
             filter: Filter::All,
             page_open: false,
+            plan: prism::plan(home),
+            blocked: None,
             dialog: None,
+            last: None,
+            change_bar: None,
             switches: [false; 3].map(Animation::new),
             now: Instant::now(),
         };
         app.load();
+        app.blocked = prism::blocked(home, &app.proc);
         app.switches = app.selected_granted().flags().map(|on| Animation::new(on).quick().easing(Easing::EaseOutCubic));
         app
     }
@@ -278,9 +327,10 @@ impl App {
         }
     }
 
-    fn set(&mut self, folder: String, options: Options) {
+    /// Saves one instance's permissions. Returns whether the file was written.
+    fn set(&mut self, folder: String, options: Options) -> bool {
         if self.locked.is_some() {
-            return;
+            return false;
         }
         let mut config = self.config.clone();
         if options == Options::default() {
@@ -289,50 +339,100 @@ impl App {
             config.insert(folder.clone(), options);
         }
         self.notice = None;
-        self.failure = match self.commit(config) {
-            Err(Some(error)) => Some(Failure { folder, options, error }),
+        let result = self.commit(config);
+        self.failure = match &result {
+            Err(Some(error)) => Some(Failure { folder, options, error: error.clone() }),
             _ => None,
         };
         self.animate();
+        result.is_ok()
     }
 
-    fn apply(&mut self) {
-        if let Some(problem) = &self.locked {
-            let detail = format!("{problem}. Fix it or move it aside, then apply again.");
-            self.dialog = Some(Err(Refusal { title: "Fix the settings file first", detail }));
+    /// Saves a switch or preset and says what changed, with Undo.
+    fn change(&mut self, options: Options, what: String) {
+        let Some(instance) = self.selected() else {
+            return;
+        };
+        let (folder, name, before) = (instance.folder.clone(), instance.name.clone(), self.settings(&instance.folder));
+        self.change_bar = None;
+        if self.set(folder.clone(), options) {
+            let text = format!("{what} for {name}. Takes effect at the next launch.");
+            self.change_bar = Some(ChangeBar { text, undo: Some((folder, before)) });
+        }
+    }
+
+    /// Opens the review with the changes `origin` asks for ticked.
+    fn review(&mut self, origin: Origin) {
+        self.refresh();
+        if self.locked.is_some() || self.blocked.is_some() {
             return;
         }
-        if self.reload_if_changed() {
+        let plan = prism::plan(&self.home);
+        let ticked = match origin {
+            Origin::All => plan.all(),
+            Origin::Instance(folder) => plan.for_instance(&folder),
+            Origin::Script => plan.script(),
+        };
+        self.dialog = Some(Dialog::Review { plan, ticked, error: None });
+    }
+
+    /// Makes the ticked changes: settings file first, then Prism's files.
+    fn confirm(&mut self) {
+        let Some(Dialog::Review { plan, ticked, .. }) = self.dialog.take() else {
             return;
+        };
+        let reopen = |app: &mut App, plan, ticked, error: &str| {
+            app.dialog = Some(Dialog::Review { plan, ticked, error: Some(error.to_owned()) });
+        };
+        self.blocked = prism::blocked(&self.home, &self.proc);
+        if let Some(blocked) = &self.blocked {
+            let why = blocked_text(blocked);
+            return reopen(self, plan, ticked, &why);
         }
-        // Apply drops the flags from wrapper commands. Keep what they granted
-        // here, or worlds that persisted yesterday would be disposable today.
-        let mut moved = Vec::new();
-        for instance in Prism::read(&self.home).instances {
-            if instance.flags != Options::default() {
-                let flags = PERMISSIONS.iter().zip(instance.flags.flags()).filter(|(_, on)| *on).map(|(p, _)| p.flag);
-                let detail =
-                    format!("Moved {} from its wrapper command into this app", flags.collect::<Vec<_>>().join(" "));
-                let settings = self.config.entry(instance.folder).or_default();
-                *settings = settings.or(instance.flags);
-                moved.push(Step { outcome: Outcome::Changed, what: instance.name, detail });
+        if self.locked.is_some() {
+            return reopen(self, plan, ticked, "The settings file is broken. Fix it before changing Prism.");
+        }
+        // Prism's files may have changed while the review was open.
+        let fresh = prism::plan(&self.home);
+        if ticked.iter().any(|id| plan.get(id) != fresh.get(id)) {
+            let ticked = ticked.into_iter().filter(|id| fresh.get(id).is_some()).collect();
+            return reopen(self, fresh, ticked, "Prism's files changed since this list was made. Check it again.");
+        }
+        // Flags leave the commands, so what they opened is kept in the settings file first.
+        let moves = plan.moves(&ticked);
+        if !moves.is_empty() {
+            let mut config = self.config.clone();
+            for (folder, flags) in moves {
+                let settings = config.entry(folder).or_default();
+                *settings = settings.or(flags);
+            }
+            if let Err(error) = self.commit(config) {
+                let error = error.unwrap_or_else(|| self.notice.clone().unwrap_or_default());
+                return reopen(self, plan, ticked, &format!("{error} Nothing in Prism was changed."));
             }
         }
-        if !moved.is_empty()
-            && let Err(err) = self.save(&self.config)
-        {
-            self.load();
-            let detail = format!("Could not save {}: {err}", self.config_path.display());
-            self.dialog = Some(Err(Refusal { title: "Your settings couldn't be saved", detail }));
+        self.last = Some(prism::apply(&self.home, &plan, &ticked));
+        self.dialog = Some(Dialog::Result { error: None });
+        self.refresh();
+    }
+
+    fn undo(&mut self) {
+        self.blocked = prism::blocked(&self.home, &self.proc);
+        if let Some(blocked) = &self.blocked {
+            self.dialog = Some(Dialog::Result { error: Some(blocked_text(blocked)) });
             return;
         }
-        self.loaded = fs::read_to_string(&self.config_path).ok();
-        self.dialog = Some(prism::apply(&self.home, &self.proc).map(|steps| moved.into_iter().chain(steps).collect()));
+        if let Some(last) = &self.last {
+            self.last = Some(prism::undo(last));
+        }
+        self.dialog = Some(Dialog::Result { error: None });
         self.refresh();
     }
 
     fn refresh(&mut self) {
         self.prism = Prism::read(&self.home);
+        self.plan = prism::plan(&self.home);
+        self.blocked = prism::blocked(&self.home, &self.proc);
         if self.changed_on_disk() {
             self.load();
         }
@@ -346,6 +446,9 @@ impl App {
         match message {
             Message::Back => self.page_open = false,
             Message::Select(folder) => {
+                if self.selected.as_ref() != Some(&folder) {
+                    self.change_bar = None;
+                }
                 self.selected = Some(folder);
                 self.page_open = true;
                 self.animate();
@@ -356,11 +459,19 @@ impl App {
                 };
                 let mut flags = self.settings(&folder).flags();
                 flags[index] = !flags[index];
-                self.set(folder, Options::new(flags[0], flags[1], flags[2]));
+                let what = format!("{} {}", PERMISSIONS[index].short, if flags[index] { "opened" } else { "sealed" });
+                self.change(Options::new(flags[0], flags[1], flags[2]), what);
             }
             Message::Preset(options) => {
-                if let Some(folder) = self.selected.clone() {
-                    self.set(folder, options);
+                let name = PRESETS.iter().find(|preset| preset.3 == options).map_or("", |preset| preset.0);
+                self.change(options, format!("Switched to {name}"));
+            }
+            Message::UndoPermission => {
+                if let Some(ChangeBar { undo: Some((folder, before)), .. }) = self.change_bar.take()
+                    && self.set(folder, before)
+                {
+                    let text = "Change undone. Takes effect at the next launch.".to_owned();
+                    self.change_bar = Some(ChangeBar { text, undo: None });
                 }
             }
             Message::Retry => {
@@ -370,7 +481,19 @@ impl App {
             }
             Message::Search(search) => self.search = search,
             Message::Filter(filter) => self.filter = filter,
-            Message::Apply => self.apply(),
+            Message::Review(origin) => self.review(origin),
+            Message::Pick(id, on) => {
+                if let Some(Dialog::Review { plan, ticked, .. }) = &mut self.dialog {
+                    *ticked = plan.toggle(ticked, &id, on);
+                }
+            }
+            Message::Confirm => self.confirm(),
+            Message::Undo => self.undo(),
+            Message::ShowLast => {
+                if self.last.is_some() {
+                    self.dialog = Some(Dialog::Result { error: None });
+                }
+            }
             Message::CloseDialog => self.dialog = None,
             Message::Refresh => self.refresh(),
             Message::MoveAside => {
@@ -381,7 +504,7 @@ impl App {
                 self.load();
                 self.animate();
             }
-            Message::Tick(now) => self.now = now,
+            Message::Frame(now) => self.now = now,
         }
     }
 
@@ -390,10 +513,20 @@ impl App {
             matches!(event, iced::Event::Window(window::Event::Focused)).then_some(Message::Refresh)
         });
         if self.switches.iter().any(|switch| switch.is_animating(self.now)) {
-            Subscription::batch([focus, window::frames().map(Message::Tick)])
+            Subscription::batch([focus, window::frames().map(Message::Frame)])
         } else {
             focus
         }
+    }
+}
+
+/// Why changes to Prism can't be made, in a sentence for a disabled button.
+fn blocked_text(blocked: &Blocked) -> String {
+    match blocked {
+        Blocked::Running => {
+            "Close Prism Launcher first. It rewrites these files when it exits, which would undo the change.".to_owned()
+        }
+        Blocked::Path(why) => why.clone(),
     }
 }
 
@@ -452,6 +585,7 @@ mod tests {
         let mut app = App::new(root.path(), root.path());
         // Never the real /proc: a Prism running on this machine must not matter.
         app.proc = root.path().join("proc");
+        app.update(Message::Refresh);
         (root, app)
     }
 
@@ -504,13 +638,11 @@ mod tests {
         assert!(!try_click(&mut app, "Multiplayer"));
         assert!(!try_click(&mut app, "Sealed"));
         assert!(!try_click(&mut app, "Saved as you go. Changes apply the next time an instance launches."));
-        // The broken file's banner replaces the one that offers changes to Prism.
-        assert!(!try_click(&mut app, "Apply to Prism"));
-        app.update(Message::Apply);
+        // A broken settings file blocks changes to Prism too.
+        app.update(Message::Review(Origin::All));
+        assert!(app.dialog.is_none());
         assert_eq!(fs::read_to_string(&app.config_path).unwrap(), raw);
-        assert!(matches!(&app.dialog, Some(Err(refusal)) if refusal.title == "Fix the settings file first"));
 
-        app.update(Message::CloseDialog);
         click(&mut app, "Move it aside");
         assert_eq!(fs::read_to_string(app.config_path.with_extension("json.broken")).unwrap(), raw);
         click(&mut app, "Network");
@@ -586,30 +718,105 @@ mod tests {
         assert!(fs::metadata(&app.config_path).is_err());
     }
 
+    fn prism_file(root: &tempfile::TempDir, file: &str) -> PathBuf {
+        root.path().join(".local/share/PrismLauncher").join(file)
+    }
+
+    fn read(root: &tempfile::TempDir, file: &str) -> String {
+        fs::read_to_string(prism_file(root, file)).unwrap()
+    }
+
     #[test]
-    fn apply_keeps_what_wrapper_command_flags_granted() {
+    fn moving_flags_into_the_app_keeps_what_they_granted() {
         let (root, mut app) = setup(Some(r#"{"ATM10": {"keep_saves": false, "online": false, "audio": true}}"#));
         let wrapper = root.path().join(".local/bin/prism-sandbox");
-        let cfg = root.path().join(".local/share/PrismLauncher/instances/ATM10/instance.cfg");
-        fs::write(root.path().join(".local/share/PrismLauncher/prismlauncher.cfg"), "[General]\n").unwrap();
-        fs::write(
-            &cfg,
+        let own = |flags: &str| {
             format!(
-                "[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand={} --keep-saves\n",
+                "[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand={}{flags}\n",
                 wrapper.display()
-            ),
+            )
+        };
+        fs::write(prism_file(&root, "instances/ATM10/instance.cfg"), own(" --keep-saves")).unwrap();
+        app.update(Message::Refresh);
+
+        click(&mut app, "Move into the app…");
+        // The script is missing, so it comes along and can't be unticked.
+        assert!(matches!(&app.dialog, Some(Dialog::Review { ticked, .. }) if ticked.len() == 2));
+        click(&mut app, "Make 2 changes");
+
+        assert!(matches!(&app.dialog, Some(Dialog::Result { error: None })));
+        assert_eq!(app.last.as_ref().unwrap().failed(), 0);
+        assert_eq!(read(&root, "instances/ATM10/instance.cfg"), own(""));
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": false, "audio": true}}));
+        assert!(app.plan.changes.is_empty());
+    }
+
+    #[test]
+    fn sandboxing_one_instance_leaves_the_others_alone_and_undo_puts_it_back() {
+        let (root, mut app) = setup(None);
+        let global = "[General]\nWrapperCommand=mangohud\nPreLaunchCommand=echo hi\n";
+        let before = "[General]\nname=All the Mods 10\n";
+        fs::write(prism_file(&root, "prismlauncher.cfg"), global).unwrap();
+        fs::create_dir(prism_file(&root, "instances/other")).unwrap();
+        fs::write(prism_file(&root, "instances/other/instance.cfg"), "[General]\nname=Other\n").unwrap();
+        app.update(Message::Refresh);
+
+        click(&mut app, "Sandbox this instance…");
+        let adopt = ChangeId::Adopt("ATM10".into());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Review { ticked, .. }) if *ticked == [ChangeId::Script, adopt.clone()])
+        );
+        // The default command is the alternative: ticking it unticks this instance's own.
+        click(&mut app, "Set Prism's default command");
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Review { ticked, .. }) if *ticked == [ChangeId::Script, ChangeId::Default])
+        );
+        click(&mut app, "Give this instance its own command: All the Mods 10");
+        click(&mut app, "Make 2 changes");
+
+        let wrapper = root.path().join(".local/bin/prism-sandbox");
+        assert_eq!(
+            read(&root, "instances/ATM10/instance.cfg"),
+            format!("{before}OverrideCommands=true\nWrapperCommand={}\nPreLaunchCommand=echo hi\n", wrapper.display())
+        );
+        assert_eq!(read(&root, "prismlauncher.cfg"), global);
+        assert_eq!(read(&root, "instances/other/instance.cfg"), "[General]\nname=Other\n");
+
+        click(&mut app, "Undo");
+        assert!(app.last.as_ref().unwrap().undone);
+        assert_eq!(read(&root, "instances/ATM10/instance.cfg"), before);
+    }
+
+    #[test]
+    fn while_prism_runs_changes_to_it_are_disabled_but_permissions_are_not() {
+        let (root, mut app) = setup(None);
+        fs::write(prism_file(&root, "prismlauncher.cfg"), "[General]\n").unwrap();
+        fs::create_dir_all(root.path().join("proc/42")).unwrap();
+        fs::write(root.path().join("proc/42/comm"), "prismlauncher\n").unwrap();
+        app.update(Message::Refresh);
+
+        assert!(try_click(&mut app, "Sandbox this instance…"));
+        assert!(app.dialog.is_none());
+        app.update(Message::Review(Origin::All));
+        assert!(app.dialog.is_none());
+
+        fs::write(
+            prism_file(&root, "prismlauncher.cfg"),
+            format!("[General]\nWrapperCommand={}\n", root.path().join(".local/bin/prism-sandbox").display()),
         )
         .unwrap();
         app.update(Message::Refresh);
+        click(&mut app, "Network");
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
+    }
 
-        click(&mut app, "Apply to Prism");
-
-        assert!(matches!(&app.dialog, Some(Ok(steps)) if steps.iter().all(|step| step.outcome == Outcome::Changed)));
-        assert_eq!(
-            fs::read_to_string(&cfg).unwrap(),
-            format!("[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand={}\n", wrapper.display())
-        );
-        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": false, "audio": true}}));
-        assert!(!app.prism.needs_apply());
+    #[test]
+    fn a_permission_change_can_be_undone_from_the_change_bar() {
+        let (_root, mut app) = setup(Some(r#"{"ATM10": {"keep_saves": true, "online": false, "audio": false}}"#));
+        click(&mut app, "Multiplayer");
+        assert!(app.change_bar.as_ref().unwrap().text.starts_with("Switched to Multiplayer for All the Mods 10."));
+        click(&mut app, "Undo");
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": true, "online": false, "audio": false}}));
+        assert!(!try_click(&mut app, "Undo"));
     }
 }
