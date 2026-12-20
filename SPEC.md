@@ -4,9 +4,10 @@ Product behaviour of `prism-sandbox-gui/`. `DESIGN.md` covers the look.
 
 Each rule is tagged:
 
-- **[Current]**: what the code does today (commit `f7b0aa6`).
-- **[Target]**: required behaviour that is not built yet.
-- **[Keep]**: current behaviour that is also the target.
+- **[Current]**: what the code did before the UI/UX audit fixes (commit
+  `f7b0aa6`). Kept for reference; it no longer describes the app.
+- **[Target]**: required behaviour. Built by the fixes for #5.
+- **[Keep]**: behaviour that was already there and stays.
 
 ## 1. What the app manages
 

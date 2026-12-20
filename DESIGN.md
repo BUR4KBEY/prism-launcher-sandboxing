@@ -4,8 +4,9 @@ Rulebook for `prism-sandbox-gui/`. Every UI change follows it. A change that
 needs something not listed here adds it to this file in the same commit.
 `SPEC.md` says what the app does; this file says how it looks and behaves.
 
-Status: the code does not follow this yet. The gaps are listed in the UI/UX
-audit issue. All values live in `src/theme.rs`; `src/main.rs` never contains a
+Status: the code follows this since the fixes for the UI/UX audit (#5).
+Departures found while building it are written into the rules below. All
+values live in `src/theme.rs`; `src/main.rs` and `src/view.rs` never contain a
 colour, a font size, a radius or a spacing number that is not a token.
 
 ## 1. Colour

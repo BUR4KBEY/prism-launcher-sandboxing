@@ -71,58 +71,81 @@ makepkg -si
 ```
 
 The package installs only the app. The wrapper script is built into the app,
-and **Apply to Prism** writes it to `~/.local/bin/prism-sandbox`, so the
-wrapper always matches the app's version.
+and the app installs it at `~/.local/bin/prism-sandbox`, so the wrapper
+always matches the app's version.
 
 Then open **Prism Sandbox** from your app menu, or run `prism-sandbox-gui`.
-To remove it, run `sudo pacman -R prism-sandbox`. The wrapper Apply installed
-in `~/.local/bin` and Prism's wrapper command stay until you remove them.
+To remove it, run `sudo pacman -R prism-sandbox`. The wrapper the app
+installed in `~/.local/bin` and Prism's wrapper command stay until you remove
+them.
 
 On another distribution, install [Rust](https://rustup.rs/) and run
 `cargo install --path prism-sandbox-gui` instead.
 
 ### With the settings app
 
-Close Prism Launcher and press **Apply to Prism**. That is the whole setup:
-
-- It installs the wrapper at `~/.local/bin/prism-sandbox`, replacing an older copy.
-- It sets that path as the wrapper command in Prism's global settings.
-- It sets the same path for each instance that overrides Prism's custom
-  commands. Other instances use the global command and are left alone.
+Close Prism Launcher, open the app and press **Review 2 changes…** in the
+banner at the top. The first time, the review ticks two changes: install the
+sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's default
+command. Nothing is written until you press **Make 2 changes**. That is the
+whole setup.
 
 ![The settings app with eight instances, one of them not sandboxed](docs/settings-app.png)
 
 Every instance starts sealed: offline, silent, nothing kept. Pick a preset or
-open one thing at a time. The ring next to each instance is its seal. A mint
-arc is sealed, an amber arc that has lifted out of the ring is open, and a
-broken red ring means the instance launches without the sandbox at all. The
-app reads Prism's own files to tell which is which, and warns when an
-instance's wrapper command carries flags or the instance runs its own
-pre-launch command.
+open one thing at a time. Each switch saves at once and takes effect at that
+instance's next launch; the line at the bottom says what changed and offers
+**Undo**. The ring next to each instance is its seal: a mint arc is sealed, an
+amber arc that has lifted out of the ring is open, and a broken red ring means
+the instance launches without the sandbox at all. A badge in the list marks an
+instance with something to fix.
 
-Apply shows what it did:
+The app reads Prism's own files to tell which instance runs the sandbox. An
+instance that doesn't shows no switches, only what that means and **Sandbox
+this instance…**. Changes to Prism are listed one per item, each with a
+checkbox, its file, the old and new value and what stops running:
 
-![The result of Apply: what changed and what was already right](docs/settings-app-apply.png)
+![The review: one change ticked for this instance, another left for later](docs/settings-app-review.png)
 
-- Apply changes only the `WrapperCommand` line of `prismlauncher.cfg` and of
-  those `instance.cfg` files. The first time it changes a file, it leaves a
-  copy beside it ending in `.prism-sandbox.bak`.
+- The banner ticks every pending change; an instance's page ticks only its
+  own. Unticked changes stay in the list of things to fix.
+- An instance on Prism's default command can be sandboxed alone: the app turns
+  "override commands" on for it and copies Prism's global pre-launch and
+  post-exit commands into it, because Prism skips those for an instance with
+  its own commands.
 - Flags in an old wrapper command, such as `--keep-saves`, move into the app's
-  settings, so nothing that was open closes by surprise.
-- It refuses to run while Prism is open, because Prism rewrites these files
-  when it exits.
-- Applying again is safe. Do it after updating the app, to update the
-  installed wrapper.
-- A wrapper command that ran another tool, such as `mangohud` or
-  `gamemoderun`, is replaced, so that tool no longer runs. The backup has the
-  old line.
+  settings first, so nothing that was open closes by surprise.
+- A command that ran another tool, such as `mangohud` or `gamemoderun`, is
+  replaced, so that tool no longer runs for that instance. The review says so
+  before you confirm.
+- The app only changes `WrapperCommand` (plus the three lines above for an
+  instance given its own command). The first time it changes a file, it leaves
+  a copy beside it ending in `.prism-sandbox.bak`.
+- While Prism runs, these buttons are disabled: Prism rewrites its files when
+  it exits. Your permissions stay editable.
+
+The result lists what changed and offers **Undo**, which puts back the exact
+previous lines. "Last change to Prism" on an instance's page reopens it until
+the app quits:
+
+![The result of the change, with Undo](docs/settings-app-result.png)
+
+After an app update the banner offers **Update the sandbox…**, which replaces
+only the installed script.
+
+Every action works from the keyboard: Tab and Shift+Tab move, Enter and Space
+press, the arrow keys move through the list, Ctrl+F searches and Esc closes a
+dialog or clears the search. The window works down to 480×480; below 720 wide
+the list and the instance's page take turns.
 
 Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
 `$XDG_CONFIG_HOME/prism-sandbox/`), keyed by the instance's folder name. The
-wrapper reads that file on every launch. Changes apply on the next launch, and
-renaming an instance's folder resets it to sealed. If the file has anything
-the wrapper does not expect, the game does not start. The app shows the
-problem and does not change the file until you fix it or move it aside:
+wrapper reads that file on every launch. Renaming an instance's folder resets
+it to sealed; the instance's Details then offer to remove the entry left for
+the old name. If the file has anything the wrapper does not expect, the game
+does not start. The app shows the problem and does not change the file until
+you fix it by hand or reset it (it asks first and keeps the broken file
+beside the new one):
 
 ![The settings app refusing to edit a broken settings file](docs/settings-app-invalid.png)
 
