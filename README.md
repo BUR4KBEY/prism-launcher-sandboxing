@@ -145,6 +145,32 @@ Per-instance settings can override it. Add flags after the command:
 Flags in a wrapper command and the app's settings add up: either can grant
 access, neither can take it away.
 
+## Display and mouse
+
+The game's Xwayland server has no window manager. Under Hyprland the wrapper
+sizes its screen to the monitor that has focus when the game starts. Under
+other compositors Xwayland keeps its default 640x480 screen and stretches it
+over the monitor. Moving the game to another monitor after launch scales the
+picture again.
+
+Without a window manager the game window does not fill the screen by itself,
+and a fullscreen toggle made in game is lost on exit like every other game
+write. Put the setting in the instance's `minecraft/options.txt` on the host
+instead:
+
+```text
+fullscreen:true
+```
+
+A small helper runs next to Xwayland. It gives each new game window the
+keyboard focus, because the game captures the mouse only while its window has
+focus, and it replaces X's default "X" cursor with an arrow.
+
+The first launch of a new Minecraft or loader version fails inside the
+sandbox. NeoForge's installer steps write into Prism's `libraries/`, which the
+sandbox mounts read-only. Run that version's installer once outside the
+sandbox, or launch it once without the wrapper and without mods.
+
 ## Test
 
 ### On your Arch desktop
@@ -326,3 +352,6 @@ icons under the ISC license; see `prism-sandbox-gui/fonts/`.
 
 - A full ATM10 launch through Prism with the wrapper, including under the seccomp filter.
 - Window placement. The game now runs in a fullscreen Xwayland window, so Hyprland's `Minecraft.*` window rule no longer matches it.
+- Mouse capture over a long session. Once, with the focus helper running, the
+  camera stopped following the mouse after the inventory closed, until focus
+  left the game and came back. A second session did not reproduce it.
