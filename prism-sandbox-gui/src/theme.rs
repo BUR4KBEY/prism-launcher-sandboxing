@@ -1,8 +1,4 @@
-//! Every colour, size, spacing and component style of the app, as set in
-//! `DESIGN.md` §1–5. `main.rs` uses these names and no raw values.
-//!
-//! Mint, amber and red mean state: sealed, opened on purpose, not sandboxed.
-//! Selection and hover are neutral.
+//! Violet for interaction, mint for protection, amber for warnings and red for failures.
 
 use iced::font::{Family, Weight};
 use iced::widget::{button, checkbox, container, scrollable, text, text_input};
@@ -22,27 +18,20 @@ pub const EXTRABOLD: Font = Font { weight: Weight::ExtraBold, ..REGULAR };
 pub const MONO: Font = Font { family: Family::Name("JetBrains Mono"), weight: Weight::Medium, ..Font::DEFAULT };
 pub const ICONS: Font = Font::with_name("lucide");
 
-// §1 Colour.
-pub const INK: Color = color!(0x080b0e);
-pub const PANEL: Color = color!(0x0c1115);
-pub const CARD: Color = color!(0x12191e);
-pub const RAISED: Color = color!(0x19232a);
-/// Hairlines and card edges. Decoration only.
-pub const LINE: Color = color!(0x22303a);
-/// The border of anything you can click or type in.
-pub const EDGE: Color = color!(0x5b6f7c);
-pub const TEXT: Color = color!(0xe9f1f0);
-pub const SOFT: Color = color!(0x9eadb3);
-pub const MUTED: Color = color!(0x7f9099);
-pub const DISABLED: Color = color!(0x62737c);
-/// Safe: sandboxed, sealed, done.
-pub const MINT: Color = color!(0x4fe3b0);
-/// Caution: access the user opened, or something to review.
-pub const AMBER: Color = color!(0xffb454);
-/// Danger: not sandboxed, failed, will not start.
-pub const RED: Color = color!(0xff6b6b);
-pub const ON_MINT: Color = color!(0x04231a);
-pub const ON_AMBER: Color = color!(0x1c1204);
+pub const INK: Color = color!(0x161622);
+pub const PANEL: Color = color!(0x101019);
+pub const CARD: Color = color!(0x20202f);
+pub const RAISED: Color = color!(0x2a2a3e);
+pub const LINE: Color = color!(0x343448);
+pub const EDGE: Color = color!(0x686880);
+pub const TEXT: Color = color!(0xf5f4ff);
+pub const SOFT: Color = color!(0xc0bfd3);
+pub const MUTED: Color = color!(0xa2a1b9);
+pub const DISABLED: Color = color!(0x838299);
+pub const MINT: Color = color!(0x75dfbd);
+pub const AMBER: Color = color!(0xffc481);
+pub const RED: Color = color!(0xff9099);
+pub const ACCENT: Color = color!(0xb7a2ff);
 
 const TINT_FILL: f32 = 0.12;
 const TINT_EDGE: f32 = 0.35;
@@ -57,39 +46,35 @@ pub const S16: f32 = 16.0;
 pub const S24: f32 = 24.0;
 pub const S32: f32 = 32.0;
 
-pub const R_CONTROL: f32 = 12.0;
-pub const R_CARD: f32 = 16.0;
-pub const R_DIALOG: f32 = 20.0;
+pub const R_CONTROL: f32 = 8.0;
+pub const R_CARD: f32 = 12.0;
+pub const R_DIALOG: f32 = 16.0;
 pub const R_PILL: f32 = 999.0;
 
 pub const BUTTON: f32 = 36.0;
-pub const LIST_ROW: f32 = 52.0;
+pub const LIST_ROW: f32 = 60.0;
 pub const SWITCH: (f32, f32) = (44.0, 24.0);
 pub const KNOB: f32 = 18.0;
-pub const PILL: f32 = 24.0;
 pub const BADGE: f32 = 36.0;
 pub const SMALL_BADGE: f32 = 24.0;
 
 // §6 Layout. Breakpoints on the window width, then on the content width.
 pub const WIDE: f32 = 960.0;
 pub const MEDIUM: f32 = 720.0;
-pub const LIST_WIDE: f32 = 280.0;
-pub const LIST_MEDIUM: f32 = 240.0;
-pub const CONTENT_MAX: f32 = 880.0;
-pub const DIALOG_MAX: f32 = 560.0;
-pub const BANNER_SPLIT: f32 = 560.0;
-pub const PRESETS_SPLIT: f32 = 480.0;
+pub const LIST_WIDE: f32 = 320.0;
+pub const LIST_MEDIUM: f32 = 272.0;
+pub const CONTENT_MAX: f32 = 920.0;
+pub const DIALOG_MAX: f32 = 612.0;
+pub const BANNER_SPLIT: f32 = 660.0;
+pub const PRESETS_SPLIT: f32 = 504.0;
 /// A text block is never narrower than this; the row becomes a column instead.
 pub const TEXT_MIN: f32 = 160.0;
-pub const DETAIL_LABEL: f32 = 120.0;
 
-// §4 Icons and seals.
+// Icons
 pub const ICON_SMALL: f32 = 14.0;
 pub const ICON: f32 = 16.0;
 pub const ICON_BADGE: f32 = 20.0;
 pub const ICON_HEADER: f32 = 28.0;
-pub const SEAL_SMALL: f32 = 28.0;
-pub const SEAL: f32 = 40.0;
 
 // Glyphs from the bundled Lucide subset. One meaning each.
 pub const SHIELD: char = '\u{e158}';
@@ -110,13 +95,11 @@ pub const BROKEN_FILE: char = '\u{e319}';
 pub const UNDO: char = '\u{e2a1}';
 pub const COPY: char = '\u{e09e}';
 pub const INFO: char = '\u{e0f9}';
-/// In the order of the three permissions.
-pub const PERMISSION_GLYPHS: [char; 3] = [SAVES, NETWORK, AUDIO];
 
 pub fn theme() -> Theme {
     Theme::custom(
         "Prism Sandbox",
-        theme::Palette { background: INK, text: TEXT, primary: MINT, success: MINT, warning: AMBER, danger: RED },
+        theme::Palette { background: INK, text: TEXT, primary: ACCENT, success: MINT, warning: AMBER, danger: RED },
     )
 }
 
@@ -125,10 +108,10 @@ fn role<'a>(content: impl text::IntoFragment<'a>, font: Font, size: f32, line: f
     text(content).font(font).size(size).line_height(line)
 }
 
-pub const BODY_SIZE: f32 = 14.0;
-pub const SMALL_SIZE: f32 = 12.0;
+pub const BODY_SIZE: f32 = 15.0;
+pub const SMALL_SIZE: f32 = 13.0;
 /// Display size and line height, for fitting a name into two lines.
-pub const DISPLAY_SIZE: f32 = 28.0;
+pub const DISPLAY_SIZE: f32 = 34.0;
 pub const DISPLAY_LINE: f32 = 1.15;
 
 /// Instance name, empty-state title.
@@ -217,17 +200,6 @@ pub fn banner(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Static status only. Never clickable.
-pub fn pill(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(color.scale_alpha(TINT_FILL).into()),
-        border: outline(color.scale_alpha(TINT_EDGE), R_PILL),
-        text_color: Some(color),
-        ..Default::default()
-    }
-}
-
-/// 36×36 badge, radius 12.
 pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(color.scale_alpha(TINT_FILL).into()),
@@ -260,12 +232,7 @@ pub fn dialog(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Segmented control container: one outline around its segments.
-pub fn segments(_: &Theme) -> container::Style {
-    container::Style { border: outline(EDGE, R_CONTROL), ..Default::default() }
-}
-
-/// The line at the bottom of the content pane after a change saved by itself.
+/// Save confirmation and Undo.
 pub fn change_bar(_: &Theme) -> container::Style {
     container::Style {
         background: Some(PANEL.into()),
@@ -283,8 +250,7 @@ pub fn tooltip(_: &Theme) -> container::Style {
     }
 }
 
-/// Adds the keyboard focus ring to a button style: a 2px mint border on the
-/// control's own edge, so focus never moves the layout.
+/// Keyboard focus never moves the layout.
 pub fn ring<'a>(
     style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
     focused: bool,
@@ -292,7 +258,7 @@ pub fn ring<'a>(
     move |theme, status| {
         let mut style = style(theme, status);
         if focused {
-            style.border.color = MINT;
+            style.border.color = Color::WHITE;
             style.border.width = 2.0;
         }
         style
@@ -314,14 +280,14 @@ fn disabled_button(radius: f32) -> button::Style {
 pub fn primary(_: &Theme, status: button::Status) -> button::Style {
     let fill = match status {
         button::Status::Disabled => return disabled_button(R_CONTROL),
-        button::Status::Hovered => mix(MINT, Color::WHITE, TINT_FILL),
-        button::Status::Pressed => mix(MINT, INK, TINT_FILL),
-        button::Status::Active => MINT,
+        button::Status::Hovered => mix(ACCENT, Color::WHITE, TINT_FILL),
+        button::Status::Pressed => mix(ACCENT, INK, TINT_FILL),
+        button::Status::Active => ACCENT,
     };
     button::Style {
         background: Some(fill.into()),
         border: Border { radius: R_CONTROL.into(), ..Default::default() },
-        text_color: ON_MINT,
+        text_color: INK,
         ..Default::default()
     }
 }
@@ -374,84 +340,74 @@ pub fn quiet(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A segment of a segmented control. Selected is neutral, never a state colour.
-pub fn segment(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Filters, presets and instances share a selection treatment.
+pub fn choice(selected: bool, outlined: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let (fill, text_color) = match (status, selected) {
-            (button::Status::Disabled, _) => (None, DISABLED),
-            (_, true) => (Some(RAISED), TEXT),
-            (button::Status::Hovered, false) => (Some(CARD), TEXT),
-            (button::Status::Pressed, false) => (Some(PANEL), TEXT),
-            (button::Status::Active, false) => (None, SOFT),
+        if status == button::Status::Disabled {
+            return disabled_button(R_CONTROL);
+        }
+        let fill = match status {
+            button::Status::Hovered => RAISED,
+            button::Status::Pressed => LINE,
+            _ if selected => ACCENT.scale_alpha(0.14),
+            _ if outlined => CARD,
+            _ => Color::TRANSPARENT,
+        };
+        let border = match (selected, outlined) {
+            (true, true) => ACCENT,
+            (false, true) => LINE,
+            _ => Color::TRANSPARENT,
         };
         button::Style {
-            background: fill.map(Into::into),
-            border: Border { radius: (R_CONTROL - 1.0).into(), ..Default::default() },
-            text_color,
+            background: Some(fill.into()),
+            border: outline(border, R_CONTROL),
+            text_color: if selected {
+                ACCENT
+            } else if outlined {
+                TEXT
+            } else {
+                SOFT
+            },
             ..Default::default()
         }
     }
 }
 
-/// An instance in the list.
-pub fn list_row(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let fill = match (status, selected) {
-            (_, true) => Some(RAISED),
-            (button::Status::Hovered, false) => Some(CARD),
-            (button::Status::Pressed, false) => Some(PANEL),
-            _ => None,
-        };
-        button::Style {
-            background: fill.map(Into::into),
-            border: outline(if selected { EDGE } else { Color::TRANSPARENT }, R_CONTROL),
-            text_color: TEXT,
-            ..Default::default()
-        }
-    }
-}
-
-/// A permission row: the whole row toggles its switch.
 pub fn permission_row(_: &Theme, status: button::Status) -> button::Style {
     let fill = match status {
         button::Status::Hovered => RAISED,
-        button::Status::Pressed => PANEL,
-        button::Status::Active | button::Status::Disabled => CARD,
+        button::Status::Pressed => LINE,
+        _ => Color::TRANSPARENT,
     };
     button::Style {
         background: Some(fill.into()),
-        border: outline(LINE, R_CARD),
-        text_color: if status == button::Status::Disabled { DISABLED } else { TEXT },
+        border: Border { radius: R_CONTROL.into(), ..Default::default() },
+        text_color: TEXT,
         ..Default::default()
     }
 }
 
-/// Switch track, `amount` of the way to on. On means more access, so on is amber.
 pub fn track(amount: f32, enabled: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_| {
-        let alpha = if enabled { 1.0 } else { DIM };
-        container::Style {
-            background: Some(mix(RAISED, AMBER, amount).scale_alpha(alpha).into()),
-            border: outline(EDGE.scale_alpha(alpha * (1.0 - amount)), R_PILL),
-            ..Default::default()
-        }
-    }
-}
-
-pub fn knob(amount: f32, enabled: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(mix(SOFT, ON_AMBER, amount).scale_alpha(if enabled { 1.0 } else { DIM }).into()),
+        background: Some(mix(EDGE, ACCENT, amount).scale_alpha(if enabled { 1.0 } else { DIM }).into()),
         border: Border { radius: R_PILL.into(), ..Default::default() },
         ..Default::default()
     }
 }
 
-/// A checkbox. With keyboard focus its box gets the mint ring.
+pub fn knob(amount: f32, enabled: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(mix(TEXT, INK, amount).scale_alpha(if enabled { 1.0 } else { DIM }).into()),
+        border: Border { radius: R_PILL.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 pub fn tick(focused: bool) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
     move |theme, status| {
         let mut style = tick_style(theme, status);
         if focused {
-            style.border.color = MINT;
+            style.border.color = Color::WHITE;
             style.border.width = 2.0;
         }
         style
@@ -465,19 +421,19 @@ fn tick_style(_: &Theme, status: checkbox::Status) -> checkbox::Style {
         checkbox::Status::Disabled { is_checked } => (is_checked, false, true),
     };
     let fill = match (checked, disabled) {
-        (true, false) => MINT,
-        (true, true) => MINT.scale_alpha(DIM),
+        (true, false) => ACCENT,
+        (true, true) => ACCENT.scale_alpha(DIM),
         (false, _) if hovered => RAISED,
         (false, _) => CARD,
     };
     checkbox::Style {
         background: fill.into(),
-        icon_color: ON_MINT,
+        icon_color: INK,
         border: outline(
             if disabled {
                 LINE
             } else if checked {
-                MINT
+                ACCENT
             } else {
                 EDGE
             },
@@ -492,14 +448,14 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: CARD.into(),
         border: Border {
-            color: if focused { MINT } else { EDGE },
+            color: if focused { ACCENT } else { LINE },
             width: if focused { 2.0 } else { 1.0 },
             radius: R_CONTROL.into(),
         },
         icon: MUTED,
         placeholder: MUTED,
         value: TEXT,
-        selection: MINT.scale_alpha(TINT_EDGE),
+        selection: ACCENT.scale_alpha(TINT_EDGE),
     }
 }
 

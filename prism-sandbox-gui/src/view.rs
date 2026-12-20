@@ -1,5 +1,4 @@
-//! What the window shows. Every colour, size and spacing comes from `theme`.
-//! Breakpoints follow DESIGN.md §6 and are decided here, from the window size.
+//! Instance library, access editor and Prism change review.
 
 use iced::widget::{
     button, canvas, center, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable, space, stack,
@@ -7,12 +6,12 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Padding, Shrink, Size, Theme};
 
+use crate::landscape::Landscape;
 use crate::prism::{Blocked, ChangeId, Guard, Installed, Instance, Outcome, Wrap};
-use crate::seal::{Logo, Seal};
 use crate::theme::{
-    self, AMBER, BADGE, CAUTION, ICON, ICON_BADGE, ICON_HEADER, ICON_SMALL, KNOB, LIST_ROW, MINT, MUTED, PILL, RED, S4,
-    S8, S12, S16, S24, S32, SEAL, SEAL_SMALL, SMALL_BADGE, SOFT, SWITCH, body, caption, display, heading, icon, mono,
-    small, strong, title,
+    self, ACCENT, AMBER, BADGE, CAUTION, ICON, ICON_BADGE, ICON_HEADER, ICON_SMALL, KNOB, LIST_ROW, MINT, MUTED, RED,
+    S4, S8, S12, S16, S24, S32, SMALL_BADGE, SOFT, SWITCH, body, caption, display, heading, icon, mono, small, strong,
+    title,
 };
 use crate::{ALWAYS_SEALED, App, Dialog, Filter, Message, Options, Origin, PERMISSIONS, PRESETS, blocked_text, same};
 
@@ -98,13 +97,8 @@ fn switch<'a>(amount: f32, enabled: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// Static status: 24 high, tinted, 14 icon and Small Semibold text.
-fn pill<'a>(color: Color, symbol: char, label: &'a str) -> Element<'a, Message> {
-    container(row![icon(symbol, ICON_SMALL, color), caption(label).color(color)].spacing(S8).align_y(Center))
-        .height(PILL)
-        .padding([S4, S12])
-        .style(theme::pill(color))
-        .into()
+fn divider<'a>() -> Element<'a, Message> {
+    container(space()).height(1).width(Fill).style(theme::rule).into()
 }
 
 fn badge<'a>(color: Color, symbol: char) -> Element<'a, Message> {
@@ -120,7 +114,7 @@ fn notice<'a>(color: Color, symbol: char, content: String) -> Element<'a, Messag
     row![icon(symbol, ICON_SMALL, color), small(content).color(SOFT).width(Fill)].spacing(S8).into()
 }
 
-/// What the one banner says, by the priority in SPEC.md §6.
+/// Global setup or a blocking issue, never an instance permission.
 struct Banner {
     in_list: bool,
     color: Color,
@@ -179,35 +173,6 @@ impl App {
         container(content).padding(S16).width(Fill).style(theme::banner(banner.color)).into()
     }
 
-    /// A segmented control. Each item: label, count, selected, message.
-    /// Stacked when `stacked`, one row otherwise.
-    fn segmented<'a>(
-        &'a self,
-        items: Vec<(&'a str, Option<usize>, bool, Option<Message>)>,
-        stacked: bool,
-    ) -> Element<'a, Message> {
-        let segments: Vec<Element<'a, Message>> = items
-            .into_iter()
-            .map(|(label, count, selected, message)| {
-                let mut content = row![strong(label).wrapping(text::Wrapping::None)].spacing(S8).align_y(Center);
-                if let Some(count) = count {
-                    content = content.push(mono(count.to_string()).color(MUTED));
-                }
-                // Room in proportion to the label, so a long one isn't cut while short ones idle.
-                let width = if stacked { Fill } else { iced::Length::FillPortion(label.len() as u16 + 4) };
-                let focused = self.focusable(&message, false);
-                button(container(content).center_x(Fill))
-                    .on_press_maybe(message)
-                    .width(width)
-                    .padding([S4, S4])
-                    .style(theme::ring(theme::segment(selected), focused))
-                    .into()
-            })
-            .collect();
-        let segments: Element<'a, Message> = if stacked { column(segments).into() } else { row(segments).into() };
-        container(segments).padding(1).style(theme::segments).into()
-    }
-
     fn tilde(&self, path: &std::path::Path) -> String {
         match path.strip_prefix(&self.home) {
             Ok(rest) => format!("~/{}", rest.display()),
@@ -240,11 +205,11 @@ impl App {
         };
         let base: Element<'_, Message> = match mode {
             Mode::Narrow if self.page_open || self.prism.instances.is_empty() => self.content(size.width, mode, error),
-            Mode::Narrow => self.list(size.width, mode, status.or(error), fine),
+            Mode::Narrow => self.list(size, mode, status.or(error), fine),
             Mode::Wide | Mode::Medium => {
                 let list = if mode == Mode::Wide { theme::LIST_WIDE } else { theme::LIST_MEDIUM };
                 row![
-                    self.list(list, mode, status, fine),
+                    self.list(Size::new(list, size.height), mode, status, fine),
                     container(space()).width(1).height(Fill).style(theme::rule),
                     self.content(size.width - list - 1.0, mode, error)
                 ]
@@ -264,12 +229,12 @@ impl App {
     }
 
     fn pad(mode: Mode) -> f32 {
-        if mode == Mode::Wide { S24 } else { S16 }
+        if mode == Mode::Wide { S32 } else { S16 }
     }
 
     fn zoom_controls(&self) -> Element<'_, Message> {
         let control = |label: String, step, hint: &str| {
-            let button = small_act(None, label, theme::secondary, Some(Message::Zoom(step)));
+            let button = small_act(None, label, theme::quiet, Some(Message::Zoom(step)));
             tip(self.place(button, false), hint.to_owned())
         };
         row![
@@ -284,34 +249,14 @@ impl App {
         .into()
     }
 
-    /// The instance list pane, `width` wide.
-    fn list(&self, width: f32, mode: Mode, status: Option<Banner>, fine: bool) -> Element<'_, Message> {
+    fn list(&self, size: Size, mode: Mode, status: Option<Banner>, fine: bool) -> Element<'_, Message> {
+        let width = size.width;
         let inner = width - 2.0 * S16;
         let instances = &self.prism.instances;
-        let (summary, banner) = if mode == Mode::Narrow { (None, status) } else { (status, None) };
-        let mut actions = Vec::new();
-        let tagline: Element<'_, Message> = if let Some(summary) = summary {
-            actions = summary.buttons;
-            let line = row![icon(summary.symbol, ICON_SMALL, summary.color), small(summary.title).color(summary.color)];
-            tip(line.spacing(S8), summary.detail)
-        } else if fine && !instances.is_empty() {
-            let line = match instances.len() {
-                1 => "Sandboxed".to_owned(),
-                total => format!("All {total} sandboxed"),
-            };
-            row![icon(theme::SHIELD_CHECK, ICON_SMALL, MINT), small(line).color(MINT)].spacing(S8).into()
-        } else {
-            small("Sealed unless you open it").color(MUTED).into()
-        };
-        let brand = row![canvas(Logo).width(BADGE).height(BADGE), column![title("Prism Sandbox"), tagline].spacing(S4)]
-            .spacing(S12)
-            .align_y(Center);
-        let mut pane = column![brand].spacing(S16);
-        if let Some(banner) = banner {
-            pane = pane.push(self.banner_view(banner, inner));
-        }
+        let brand = row![icon(theme::SHIELD, ICON_HEADER, ACCENT), title("Prism Sandbox")].align_y(Center).spacing(S12);
+        let mut pane = column![container(brand).padding([S8, S4])].spacing(S16);
         if instances.is_empty() {
-            return container(pane.push(self.zoom_controls()))
+            return container(pane.push(space::vertical()).push(self.zoom_controls()))
                 .width(width)
                 .height(Fill)
                 .padding(S16)
@@ -319,154 +264,182 @@ impl App {
                 .into();
         }
 
-        let search = text_input("Search instances", &self.search)
+        let search = text_input("Find an instance", &self.search)
             .id(crate::SEARCH)
             .on_input(Message::Search)
+            .on_submit_maybe(self.selected.clone().map(Message::Select))
             .icon(theme::search_icon())
             .padding([S8, S12])
             .size(theme::BODY_SIZE)
             .style(theme::input);
-        // A clear button inside the box while it has text.
-        let search: Element<'_, Message> = if self.search.is_empty() {
-            search.into()
-        } else {
-            let clear =
-                button(glyph(theme::CLOSE, ICON)).on_press(Message::ClearSearch).padding(S4).style(theme::quiet);
-            stack![search, container(clear).align_right(Fill).center_y(Fill).padding([0.0, S8])].into()
-        };
-
-        let is_open = |instance: &&Instance| self.granted(instance) != Options::default();
-        let is_exposed = |instance: &&Instance| matches!(instance.guard, Guard::Exposed(_));
-        // The search box draws its own focus.
         self.focusable(&Some(Message::FocusSearch), false);
-        let filters = self.segmented(
-            [
-                (Filter::All, "All", instances.len()),
-                (Filter::Open, "Open", instances.iter().filter(is_open).count()),
-                (Filter::Exposed, "Not sandboxed", instances.iter().filter(is_exposed).count()),
-            ]
-            .into_iter()
-            .map(|(filter, label, count)| (label, Some(count), self.filter == filter, Some(Message::Filter(filter))))
-            .collect(),
-            inner < theme::LIST_WIDE - 2.0 * S16,
-        );
+        // Keep the input at the same widget path when the clear button appears.
+        let mut search = row![search].spacing(S4).align_y(Center);
+        if !self.search.is_empty() {
+            let clear = button(glyph(theme::CLOSE, ICON)).on_press(Message::ClearQuery).padding(S8).style(theme::quiet);
+            search = search.push(clear);
+        }
+        let mut filters = row![].spacing(S4);
+        for (filter, label) in [(Filter::All, "All"), (Filter::Online, "Online"), (Filter::Exposed, "No sandbox")] {
+            let count = instances.iter().filter(|i| self.matches_filter(i, filter)).count();
+            let message = Some(Message::Filter(filter));
+            let focused = self.focusable(&message, false);
+            let mut item = row![caption(label)].spacing(S4).align_y(Center);
+            if inner >= 280.0 && instances.len() < 100 {
+                item = item.push(small(count.to_string()));
+            }
+            filters = filters.push(
+                button(container(item).center_x(Fill))
+                    .width(iced::Length::FillPortion(label.len() as u16 + 4))
+                    .padding([S8, 0.0])
+                    .style(theme::ring(theme::choice(self.filter == filter, false), focused))
+                    .on_press_maybe(message),
+            );
+        }
 
         let visible = self.visible();
         let mut list = column![].spacing(S4);
         for instance in &visible {
-            let granted = self.granted(instance);
-            // A broken settings file stops every launch, so it outranks the sandbox state.
-            let sandboxed = matches!(instance.guard, Guard::Global | Guard::Own) && self.locked.is_none();
-            let open: Vec<_> =
-                PERMISSIONS.iter().zip(granted.flags()).filter(|(_, on)| *on).map(|(p, _)| p.short).collect();
-            let (status, color) = match (sandboxed, open.is_empty()) {
-                (false, _) if self.locked.is_some() => ("Won't start".to_owned(), RED),
-                (false, _) if matches!(instance.guard, Guard::Unreadable(_)) => ("Can't be read".to_owned(), RED),
-                (false, _) => ("Not sandboxed".to_owned(), RED),
-                (true, true) => ("Sealed".to_owned(), MINT),
-                (true, false) => (format!("{} open", open.join(" + ")), AMBER),
+            let (status, color, symbol) = match &instance.guard {
+                Guard::Exposed(_) => ("Not sandboxed", RED, theme::SHIELD_OFF),
+                Guard::Unreadable(_) => ("Can't be read", RED, CAUTION),
+                _ if self.locked.is_some() => ("Settings error", RED, theme::FAILED),
+                _ if self.plan.script_required => ("Script required", AMBER, CAUTION),
+                _ => {
+                    let access = match self.granted(instance).flags() {
+                        [false, false, false] => "No permissions",
+                        [true, false, false] => "Saves",
+                        [false, false, true] => "Audio",
+                        [true, false, true] => "Saves · Audio",
+                        [false, true, false] => "Online",
+                        [true, true, false] => "Saves · Online",
+                        [false, true, true] => "Online · Audio",
+                        [true, true, true] => "Saves · Online · Audio",
+                    };
+                    let symbol = if instance.hooks || instance.flags != Options::default() {
+                        CAUTION
+                    } else {
+                        theme::SHIELD_CHECK
+                    };
+                    (access, MUTED, symbol)
+                }
             };
             let selected = mode != Mode::Narrow && self.selected.as_ref() == Some(&instance.folder);
-            // Something to fix: not sandboxed, or a change to Prism waits for it.
-            let pending = self.plan.changes.iter().any(|change| change.id.folder() == Some(&instance.folder));
-            let marker = match (sandboxed, pending) {
-                (false, _) => Some((RED, theme::SHIELD_OFF)),
-                (true, true) => Some((AMBER, CAUTION)),
-                (true, false) => None,
-            };
-            let marker_width = if marker.is_some() { SMALL_BADGE + S12 } else { 0.0 };
-            let text_width = inner - 2.0 * S12 - SEAL_SMALL - S12 - marker_width;
-            let mut content = row![
-                canvas(Seal::small(granted.flags().map(f32::from), sandboxed)).width(SEAL_SMALL).height(SEAL_SMALL),
+            let text_width = inner - 2.0 * S12 - BADGE - 2.0 * S12 - ICON;
+            let content = row![
+                canvas(Landscape(&instance.folder)).width(BADGE).height(BADGE),
                 column![
                     strong(ellipsize(&instance.name, fits(text_width, theme::BODY_SIZE)))
+                        .color(theme::TEXT)
                         .wrapping(text::Wrapping::None),
-                    small(ellipsize(&status, fits(text_width, theme::SMALL_SIZE)))
-                        .color(color)
-                        .wrapping(text::Wrapping::None)
+                    small(status).color(color).wrapping(text::Wrapping::None)
                 ]
                 .spacing(S4)
                 .clip(true)
                 .width(Fill),
+                icon(
+                    symbol,
+                    ICON,
+                    if symbol == CAUTION {
+                        AMBER
+                    } else if symbol == theme::SHIELD_CHECK {
+                        MINT
+                    } else {
+                        RED
+                    }
+                ),
             ]
             .spacing(S12)
             .align_y(Center);
-            if let Some((color, symbol)) = marker {
-                content = content.push(small_badge(color, symbol));
-            }
             let select = Some(Message::Select(instance.folder.clone()));
             let focused = self.focusable(&select, false);
-            let row = button(container(content).height(Fill).align_y(Center))
+            let item = button(container(content).height(Fill).align_y(Center))
                 .on_press_maybe(select)
                 .width(Fill)
                 .height(LIST_ROW)
                 .padding([0.0, S12])
-                .style(theme::ring(theme::list_row(selected), focused));
-            list = list.push(tip(row, instance.name.clone()));
+                .style(theme::ring(theme::choice(selected, false), focused));
+            list = list.push(tip(item, format!("{} · {}", instance.name, instance.folder)));
         }
         if visible.is_empty() {
-            let clear =
-                self.place(small_act(None, "Clear search and filter", theme::quiet, Some(Message::ClearSearch)), false);
-            list = list.push(column![small("Nothing matches.").color(MUTED), clear].spacing(S8).padding([S12, S12]));
+            let clear = self
+                .place(small_act(None, "Clear search and filter", theme::secondary, Some(Message::ClearSearch)), true);
+            list = list.push(column![body("No matching instances").color(MUTED), clear].spacing(S12));
         }
-
-        let pane = pane.push(search).push(filters);
+        let mut footer = column![divider()].spacing(S12);
+        if let Some(summary) = status {
+            if summary.in_list {
+                let line = row![icon(summary.symbol, ICON, summary.color), strong(summary.title).color(summary.color)]
+                    .spacing(S8)
+                    .align_y(Center);
+                footer = footer.push(tip(line, summary.detail));
+                for action in summary.buttons {
+                    footer = footer.push(self.place(Act { style: theme::secondary, ..action }, true));
+                }
+            } else {
+                footer = footer.push(self.banner_view(summary, inner));
+            }
+        } else if fine {
+            footer = footer.push(
+                row![
+                    icon(theme::SHIELD_CHECK, ICON, MINT),
+                    strong(format!("All {} sandboxed", instances.len())).color(MINT)
+                ]
+                .spacing(S8)
+                .align_y(Center),
+            );
+        }
+        if self.last.is_some() {
+            footer = footer.push(self.place(
+                small_act(Some(theme::UNDO), "Last change to Prism", theme::quiet, Some(Message::ShowLast)),
+                true,
+            ));
+        }
+        footer = footer.push(self.zoom_controls());
+        pane = pane.push(search).push(filters);
         let scroll = |items| scrollable(items).direction(theme::scrollbar()).style(theme::scroll).height(Fill);
-        let mut pane = if mode == Mode::Narrow {
-            // A stacked banner and filters can otherwise crowd every instance off screen.
-            column![scroll(pane.push(list))]
+        let pane = if mode == Mode::Narrow || size.height < 450.0 {
+            column![scroll(pane.push(footer).push(list))]
         } else {
-            pane.push(scroll(list))
+            pane.push(scroll(list)).push(footer)
         };
-        for action in actions {
-            pane = pane.push(self.place(Act { style: theme::secondary, ..action }, true));
-        }
-        let pane = pane.push(self.zoom_controls()).spacing(S16);
         container(pane).width(width).height(Fill).padding(S16).style(theme::list_pane).into()
     }
 
-    /// Only blocking errors belong above the selected instance.
     fn content(&self, width: f32, mode: Mode, banner: Option<Banner>) -> Element<'_, Message> {
         let pad = Self::pad(mode);
         let inner = (width - 2.0 * pad).min(theme::CONTENT_MAX);
-        let mut pinned = column![].spacing(S16).max_width(theme::CONTENT_MAX);
-        let back = mode == Mode::Narrow && !self.prism.instances.is_empty();
-        if back {
-            pinned =
-                pinned.push(self.place(small_act(Some(theme::BACK), "Back", theme::quiet, Some(Message::Back)), false));
+        let mut pane = column![];
+        if mode == Mode::Narrow && !self.prism.instances.is_empty() {
+            let back = self.place(small_act(Some(theme::BACK), "Back", theme::quiet, Some(Message::Back)), false);
+            pane = pane.push(container(back).padding(S8));
         }
-        let has_pinned = back || banner.is_some();
+        let mut page = column![].spacing(S16);
         if let Some(banner) = banner {
-            pinned = pinned.push(self.banner_view(banner, inner));
+            page = page.push(
+                container(container(self.banner_view(banner, inner)).max_width(inner))
+                    .center_x(Fill)
+                    .padding([S16, pad]),
+            );
         }
-        let pinned = container(pinned).padding(if has_pinned {
-            Padding { bottom: S16, ..Padding::new(pad) }
+        if let Some(instance) = self.selected() {
+            page = page.push(self.page(instance, inner, pad));
         } else {
-            Padding::ZERO
-        });
-        let page = match self.selected() {
-            Some(instance) => self.page(instance, inner),
-            None => return column![pinned, self.empty()].into(),
-        };
-        let page = container(container(page).max_width(theme::CONTENT_MAX))
-            .padding(Padding { top: if has_pinned { 0.0 } else { pad }, ..Padding::new(pad) });
-        let mut pane = column![
-            pinned.height(Shrink),
-            scrollable(page).direction(theme::scrollbar()).style(theme::scroll).height(Fill)
-        ];
+            page = page.push(self.empty());
+        }
+        pane = pane.push(scrollable(page).direction(theme::scrollbar()).style(theme::scroll).height(Fill));
         if let Some(bar) = &self.change_bar {
-            let mut line = row![icon(theme::CHECK, ICON_SMALL, MINT), small(&bar.text).color(SOFT).width(Fill)]
-                .spacing(S8)
-                .align_y(Center);
+            let message = middle(&bar.text, 2 * fits(inner - 112.0, theme::BODY_SIZE));
+            let mut line =
+                row![icon(theme::CHECK, ICON, MINT), body(message).color(SOFT).width(Fill)].spacing(S8).align_y(Center);
             if bar.undo.is_some() {
-                line =
-                    line.push(self.place(
-                        small_act(Some(theme::UNDO), "Undo", theme::quiet, Some(Message::UndoPermission)),
-                        false,
-                    ));
+                line = line.push(self.place(
+                    small_act(Some(theme::UNDO), "Undo", theme::secondary, Some(Message::UndoPermission)),
+                    false,
+                ));
             }
             pane = pane.push(
-                container(container(line).max_width(theme::CONTENT_MAX)).padding([S8, pad]).style(theme::change_bar),
+                container(container(line).max_width(inner)).center_x(Fill).padding([S12, pad]).style(theme::change_bar),
             );
         }
         pane.into()
@@ -513,9 +486,9 @@ impl App {
             banner(
                 RED,
                 theme::BROKEN_FILE,
-                "The settings file is broken, so no instance will start".to_owned(),
+                "Sandboxed games can’t start".to_owned(),
                 format!(
-                    "{}. Fix it by hand (this window checks again when you come back), or reset it.",
+                    "{}. Correct the settings file and return here, or reset it to start over.",
                     self.short(problem)
                 ),
                 vec![
@@ -558,12 +531,21 @@ impl App {
             );
             status(RED, CAUTION, title, detail, review())
         } else if total == 0 && default_pending {
-            let detail = then("Mods in its instances can reach everything you can. Review the changes that fix it.");
-            banner(RED, theme::SHIELD_OFF, "Prism isn't using the sandbox yet".to_owned(), detail, review())
+            let detail =
+                then("Use the sandbox by default for new instances. You’ll review the files before anything changes.");
+            banner(ACCENT, theme::SHIELD, "Set up Prism Sandbox".to_owned(), detail, review())
         } else if exposed > 0 {
             let title = format!("{exposed} of {total} not sandboxed");
             let detail = then("Mods in these instances can reach everything you can.");
             status(RED, theme::SHIELD_OFF, title, detail, review())
+        } else if count > 1 || default_pending {
+            status(
+                AMBER,
+                CAUTION,
+                "Review Prism setup".into(),
+                then("Check the default command and sandbox script."),
+                review(),
+            )
         } else if prism.installed != Installed::Current {
             let (title, detail, label) = if prism.installed == Installed::Missing {
                 (
@@ -590,216 +572,207 @@ impl App {
         }
     }
 
-    /// What a page shows instead of switches when they would not mean anything.
-    fn blocked<'a>(&'a self, instance: &'a Instance) -> Element<'a, Message> {
-        let (title, text) = match (&self.locked, &instance.guard) {
-            (Some(_), _) => (
-                "Won't start",
-                "The settings file is broken, so the sandbox refuses to launch any instance. Fix the file to see and change what this instance may do.".to_owned(),
-            ),
-            (None, Guard::Unreadable(why)) => (
-                "Can't be read",
-                format!("{} Prism may still launch it, without the sandbox. Check the file's permissions.", self.short(why)),
-            ),
-            (None, Guard::Exposed(why)) => (
-                "Not sandboxed",
-                format!("{why} A mod in this instance can reach everything you can: your home folder, SSH keys and browser profiles."),
-            ),
-            (None, _) => unreachable!("only called for a locked file or an exposed instance"),
-        };
-        let mut card = column![
-            row![badge(RED, theme::SHIELD_OFF), heading(title)].spacing(S12).align_y(Center),
-            body(text).color(SOFT),
-        ]
-        .spacing(S12);
-        if self.locked.is_none() {
-            let settings = self.settings(&instance.folder).flags();
-            let stored: Vec<_> = PERMISSIONS
-                .iter()
-                .zip(settings)
-                .map(|(p, on)| format!("{} {}", p.short, if on { "open" } else { "sealed" }))
-                .collect();
-            card = card.push(small(format!("Once sandboxed: {}.", stored.join(", "))).color(SOFT));
-            if !self.plan.for_instance(&instance.folder).is_empty() && self.prism.configured {
-                let origin = Origin::Instance(instance.folder.clone());
-                let button = self.review_button("Sandbox this instance…".to_owned(), origin, theme::secondary);
-                card = card.push(self.place(button, false));
-                if let Some(reason) = self.blocked_reason() {
-                    card = card.push(notice(MUTED, theme::LOCK, reason));
-                }
-            }
-        }
-        container(card).padding(S16).width(Fill).style(theme::card).into()
-    }
-
-    /// An instance's page, laid out for a content pane `width` wide.
-    fn page<'a>(&'a self, instance: &'a Instance, width: f32) -> Element<'a, Message> {
-        let granted = self.granted(instance);
-        let locked = self.locked.is_some();
-        let amounts = self.switches.each_ref().map(|switch| switch.interpolate(0.0, 1.0, self.now));
-        let open = granted.flags().into_iter().filter(|on| *on).count();
-        let sandboxed = !locked && matches!(instance.guard, Guard::Global | Guard::Own);
-
+    fn page<'a>(&'a self, instance: &'a Instance, width: f32, pad: f32) -> Element<'a, Message> {
         let (color, symbol, status) = match &instance.guard {
-            _ if locked => (RED, theme::SHIELD_OFF, "Won't start"),
-            Guard::Global | Guard::Own => (MINT, theme::SHIELD_CHECK, "Sandboxed"),
             Guard::Exposed(_) => (RED, theme::SHIELD_OFF, "Not sandboxed"),
             Guard::Unreadable(_) => (RED, CAUTION, "Can't be read"),
+            _ if self.locked.is_some() => (RED, theme::FAILED, "Settings error"),
+            _ if self.plan.script_required => (AMBER, CAUTION, "Script required"),
+            _ if self.prism.installed != Installed::Current => (AMBER, CAUTION, "Check sandbox version"),
+            _ => (MINT, theme::SHIELD_CHECK, "Sandboxed"),
         };
-        let meta =
-            if instance.meta.is_empty() { "Minecraft version unknown".to_owned() } else { instance.meta.clone() };
-        // Two lines of the name at most, then an ellipsis.
-        let name_width = width - SEAL - S16;
-        let name = ellipsize(&instance.name, fits(name_width, theme::DISPLAY_SIZE) * 2 - 6);
+        let name_width = (width * 0.6).max(220.0);
+        let name = ellipsize(&instance.name, fits(name_width, theme::DISPLAY_SIZE) * 2 - 4);
         let lines = 2.0 * theme::DISPLAY_SIZE * theme::DISPLAY_LINE;
-        let name = container(display(name)).max_height(lines + 1.0).clip(true);
-        let mut heading_column =
-            column![tip(name, instance.name.clone()), small(meta).color(MUTED), pill(color, symbol, status)]
-                .spacing(S8)
-                .width(Fill);
-        if sandboxed {
-            // One sentence to check against what the user meant to allow.
-            let phrases = |wanted: bool, last: &str| {
-                let all = PERMISSIONS.iter().zip(granted.flags()).filter(|(_, on)| *on == wanted);
-                let all: Vec<_> = all.map(|(p, _)| if wanted { p.can } else { p.cannot }).collect();
-                match all.split_last() {
-                    Some((end, [])) => end.to_string(),
-                    Some((end, start)) => format!("{} {last} {end}", start.join(", ")),
-                    None => String::new(),
-                }
-            };
-            let verdict = match open {
-                0 => format!("Mods here can't {}. Nothing they write survives exit.", phrases(false, "or")),
-                3 => format!("Mods here can {}.", phrases(true, "and")),
-                _ => format!("Mods here can {}. They can't {}.", phrases(true, "and"), phrases(false, "or")),
-            };
-            heading_column = heading_column.push(body(verdict).color(SOFT));
-            let disable = self.review_button(
-                "Disable sandboxing…".into(),
-                Origin::Disable(instance.folder.clone()),
-                theme::danger,
-            );
-            heading_column = heading_column.push(self.place(disable, false));
+        let name = container(display(name).wrapping(text::Wrapping::WordOrGlyph)).max_height(lines + 1.0).clip(true);
+        let mut identity = column![
+            row![icon(symbol, ICON, color), strong(status).color(color)].spacing(S8).align_y(Center),
+            tip(name, instance.name.clone()),
+        ]
+        .spacing(S8)
+        .width(name_width);
+        if !instance.meta.is_empty() {
+            identity = identity.push(body(format!("Minecraft {}", instance.meta)).color(SOFT));
         }
-        let seal = canvas(Seal::small(amounts, sandboxed)).width(SEAL).height(SEAL);
-        let header = row![seal, heading_column].spacing(S16);
-
-        let mut page = column![header].spacing(S24);
-        let mut notices = Vec::new();
+        let height = if instance.name.chars().count() > fits(name_width, theme::DISPLAY_SIZE) { 184.0 } else { 148.0 };
+        let backdrop = canvas(Landscape(&instance.folder)).width(Fill).height(height);
+        let header = stack![
+            backdrop,
+            container(container(identity).width(width)).center_x(Fill).center_y(height).padding([0.0, pad])
+        ];
+        let sandboxed = matches!(instance.guard, Guard::Global | Guard::Own);
+        let mut page = column![].spacing(S24);
         if let Some(message) = &self.notice {
-            notices.push(notice(AMBER, CAUTION, self.short(message)));
-        }
-        if let Some(last) = &self.last {
-            let text = match (last.undone, last.changed()) {
-                (true, _) => "Last change to Prism: undone.".to_owned(),
-                (false, 1) => "Last change to Prism: 1 file changed.".to_owned(),
-                (false, files) => format!("Last change to Prism: {files} files changed."),
-            };
-            notices.push(
-                row![
-                    icon(theme::INFO, ICON_SMALL, MUTED),
-                    small(text).color(SOFT).width(Fill),
-                    self.place(small_act(None, "Show", theme::quiet, Some(Message::ShowLast)), false)
-                ]
-                .spacing(S8)
-                .align_y(Center)
-                .into(),
-            );
-        }
-        if sandboxed && instance.flags != Options::default() {
-            let open: Vec<_> =
-                PERMISSIONS.iter().zip(instance.flags.flags()).filter(|(_, on)| *on).map(|(p, _)| p.short).collect();
-            let text =
-                format!("{} keeps {} open, whatever you choose here.", Self::whose(instance), open.join(" and "));
-            let mut line =
-                row![icon(CAUTION, ICON_SMALL, AMBER), small(text).color(SOFT).width(Fill)].spacing(S8).align_y(Center);
-            if !self.plan.changes.is_empty() {
-                let origin = if instance.own { Origin::Instance(instance.folder.clone()) } else { Origin::All };
-                let message = Some(Message::Review(origin));
-                line = line.push(self.place(small_act(None, "Move into the app…", theme::quiet, message), false));
-            }
-            notices.push(line.into());
-        }
-        if sandboxed && let Some(reason) = self.blocked_reason() {
-            notices.push(notice(MUTED, theme::LOCK, reason));
+            page = page.push(notice(AMBER, CAUTION, self.short(message)));
         }
         if instance.hooks {
-            notices.push(notice(
-                AMBER,
-                CAUTION,
-                "It also runs its own pre-launch or post-exit command, outside the sandbox. Check it in Prism under Edit > Settings > Custom commands.".to_owned(),
-            ));
+            page = page.push(notice(AMBER, CAUTION, "This pack runs custom commands outside the sandbox. Check Settings → Custom commands in Prism before launch.".into()));
         }
-        if !notices.is_empty() {
-            page = page.push(column(notices).spacing(S8));
-        }
-        if !sandboxed {
-            return page.push(self.blocked(instance)).push(self.details(instance, width)).into();
-        }
-
-        let presets = self.segmented(
-            PRESETS
-                .iter()
-                .map(|(name, options)| (*name, None, granted == *options, Some(Message::Preset(*options))))
-                .collect(),
-            width < theme::PRESETS_SPLIT,
-        );
-
-        let rows = column((0..3).map(|index| self.permission(instance, index, amounts[index], width))).spacing(S8);
-
-        let always = row![
-            icon(theme::LOCK, ICON_SMALL, MINT),
-            small(format!("Always sealed: {}", ALWAYS_SEALED.join(" · "))).color(SOFT).width(Fill)
-        ]
-        .spacing(S8);
-
-        page.push(column![caption("Start from a preset").color(MUTED), presets].spacing(S8))
-            .push(column![caption("Or open one thing at a time").color(MUTED), rows].spacing(S8))
-            .push(always)
-            .push(self.details(instance, width))
-            .into()
-    }
-
-    /// One permission: badge, name, state, what it does now, the risk, switch.
-    fn permission<'a>(&'a self, instance: &'a Instance, index: usize, amount: f32, width: f32) -> Element<'a, Message> {
-        let permission = &PERMISSIONS[index];
-        let (on, forced) = (self.granted(instance).flags()[index], instance.flags.flags()[index]);
-        let state_color = if on { AMBER } else { MINT };
-        let (state, now) = if on { ("Open", permission.open) } else { ("Sealed", permission.sealed) };
-        let risk = format!("{} {}", if on { "A mod can" } else { "Once open, a mod can" }, permission.risk);
-        let mut words = column![
-            row![heading(permission.title), caption(state).color(state_color)].spacing(S8).align_y(Center),
-            body(now).color(SOFT),
-            row![icon(CAUTION, ICON_SMALL, if on { AMBER } else { MUTED }), small(risk).color(SOFT).width(Fill)]
-                .spacing(S8),
-        ]
-        .spacing(S4)
-        .width(Fill);
-        if forced {
-            words = words.push(
+        if self.locked.is_none() && sandboxed {
+            if self.plan.script_required {
+                page = page.push(notice(AMBER, CAUTION, "Install the sandbox script from the instance list before launching. You can choose permissions now.".into()));
+            }
+            if instance.flags != Options::default() {
+                let text = format!(
+                    "{} controls some permissions. Move them here to unlock all profiles.",
+                    Self::whose(instance)
+                );
+                let origin = if instance.own { Origin::Instance(instance.folder.clone()) } else { Origin::All };
+                let mut message = column![notice(AMBER, CAUTION, text)].spacing(S8);
+                if !self.plan.changes.is_empty() {
+                    message = message.push(self.place(
+                        small_act(None, "Move into the app…", theme::secondary, Some(Message::Review(origin))),
+                        false,
+                    ));
+                }
+                page = page.push(message);
+            }
+            page = page.push(self.profiles(instance, width));
+            let mut rows = column![];
+            for index in 0..3 {
+                if index > 0 {
+                    rows = rows.push(divider());
+                }
+                rows = rows.push(self.permission(instance, index, width));
+            }
+            let mut access = row![title("Mod permissions")].align_y(Center);
+            if width >= 440.0 {
+                access = access.push(space::horizontal()).push(small("Saves automatically · Next launch").color(MUTED));
+            }
+            page = page.push(column![access, container(rows).padding(1).style(theme::card)].spacing(S12));
+            page = page.push(
                 row![
-                    icon(theme::LOCK, ICON_SMALL, MUTED),
-                    small(format!(
-                        "Kept open by {}. Move it into the app to change it here.",
-                        Self::whose(instance).to_lowercase()
-                    ))
-                    .color(SOFT)
+                    icon(theme::LOCK, ICON, MINT),
+                    column![
+                        strong("Always blocked"),
+                        small(ALWAYS_SEALED.join("  ·  ")).color(SOFT),
+                        small("Game and mod settings persist even when worlds don’t.").color(MUTED)
+                    ]
+                    .spacing(S4)
                     .width(Fill)
                 ]
-                .spacing(S8),
+                .spacing(S12),
+            );
+        } else if let Guard::Exposed(why) = &instance.guard {
+            let mut warning = column![
+                title("Mods have your full access"),
+                body("A mod can read your files, use your network and change other instances.").color(SOFT),
+                notice(RED, CAUTION, self.short(why))
+            ]
+            .spacing(S12);
+            if self.locked.is_none() {
+                if self.prism.configured && !self.plan.for_instance(&instance.folder).is_empty() {
+                    let action = self.review_button(
+                        "Sandbox this instance…".to_owned(),
+                        Origin::Instance(instance.folder.clone()),
+                        theme::primary,
+                    );
+                    warning = warning.push(self.place(action, false));
+                }
+                page = page.push(container(warning).padding(S24).style(theme::banner(RED)).width(Fill));
+                let mut preview = column![heading("After sandboxing")].spacing(S16);
+                for (p, on) in PERMISSIONS.iter().zip(self.settings(&instance.folder).flags()) {
+                    preview = preview.push(
+                        row![
+                            icon(p.glyph, ICON, MUTED),
+                            body(p.title).width(Fill),
+                            strong(if on { "Allowed" } else { "Blocked" }).color(if on { ACCENT } else { MUTED })
+                        ]
+                        .spacing(S12)
+                        .align_y(Center),
+                    );
+                }
+                page = page.push(container(preview).width(Fill).padding(S24).style(theme::card));
+            } else {
+                page = page.push(warning);
+            }
+        } else if let Guard::Unreadable(why) = &instance.guard {
+            page = page.push(
+                column![
+                    title("Check this instance before launching"),
+                    body(self.short(why)).color(SOFT),
+                    mono(format!("instances/{}/instance.cfg", instance.folder)).color(AMBER),
+                    body("Check the file permissions and return here to refresh.").color(SOFT)
+                ]
+                .spacing(S12),
             );
         }
-        let badge = badge(if forced { state_color.scale_alpha(theme::DIM) } else { state_color }, permission.glyph);
-        let switch = switch(amount, !forced);
-        // A text block is never narrower than 160: below that the row becomes a column.
-        let content: Element<'a, Message> = if width - 2.0 * S16 - BADGE - SWITCH.0 - 2.0 * S16 >= theme::TEXT_MIN {
-            row![badge, words, switch].spacing(S16).align_y(Center).into()
-        } else {
-            column![row![badge, space::horizontal(), switch].align_y(Center), words].spacing(S12).into()
-        };
+        let details =
+            self.place(small_act(Some(theme::INFO), "Details", theme::secondary, Some(Message::Details)), false);
+        let mut actions = row![details].align_y(Center);
+        if sandboxed && self.locked.is_none() {
+            let disable = small_act(
+                Some(theme::SHIELD_OFF),
+                "Disable sandboxing…",
+                theme::quiet,
+                (!matches!(self.blocked, Some(Blocked::Path(_))))
+                    .then(|| Message::Review(Origin::Disable(instance.folder.clone()))),
+            );
+            actions = actions.push(space::horizontal()).push(self.place(disable, false));
+        }
+        page = page.push(divider()).push(actions);
+        let page = container(container(page).width(width)).padding([S24, pad]).center_x(Fill);
+        column![header, page].into()
+    }
+
+    fn profiles<'a>(&'a self, instance: &Instance, width: f32) -> Element<'a, Message> {
+        let granted = self.granted(instance);
+        let mut label = row![title("Play profile")].spacing(S12).align_y(Center);
+        if !PRESETS.iter().any(|(_, options)| *options == granted) {
+            label = label.push(caption("Custom").color(ACCENT));
+        }
+        let compact = width < theme::PRESETS_SPLIT;
+        let profiles = PRESETS.iter().zip(["No permissions", "Saves + audio", "All permissions"]).map(
+            |(&(name, options), detail)| {
+                let selected = options == granted;
+                let allowed = options.or(instance.flags) == options;
+                let message = allowed.then_some(Message::Preset(options));
+                let focused = self.focusable(&message, false);
+                let mut line = row![strong(name)].align_y(Center).spacing(S8);
+                if selected {
+                    line = line.push(space::horizontal()).push(icon(theme::CHECK, ICON, ACCENT));
+                }
+                if !allowed {
+                    line = line.push(icon(theme::LOCK, ICON_SMALL, MUTED));
+                }
+                let description = small(detail).color(if allowed { SOFT } else { theme::DISABLED });
+                let content: Element<'_, Message> = if compact {
+                    row![line.width(Fill), description].align_y(Center).into()
+                } else {
+                    column![line, description].spacing(S4).into()
+                };
+                button(content)
+                    .on_press_maybe(message)
+                    .width(Fill)
+                    .padding(if compact { S8 } else { S12 })
+                    .style(theme::ring(theme::choice(selected, true), focused))
+                    .into()
+            },
+        );
+        let controls: Element<'_, Message> =
+            if compact { column(profiles).spacing(S4).into() } else { row(profiles).spacing(S12).into() };
+        column![label, controls].spacing(S12).into()
+    }
+
+    fn permission<'a>(&'a self, instance: &Instance, index: usize, width: f32) -> Element<'a, Message> {
+        let p = &PERMISSIONS[index];
+        let (on, forced) = (self.granted(instance).flags()[index], instance.flags.flags()[index]);
+        let amount = self.switches[index].interpolate(0.0, 1.0, self.now);
+        let mut line = row![].spacing(S12).align_y(Center);
+        if width >= 440.0 {
+            line = line.push(badge([ACCENT, theme::AMBER, MINT][index], p.glyph));
+        }
+        let words =
+            column![heading(p.title), small(if on { p.open } else { p.sealed }).color(SOFT)].spacing(S4).width(Fill);
+        line = line.push(words);
+        if forced {
+            line = line.push(icon(theme::LOCK, ICON, AMBER));
+        } else if width >= 540.0 {
+            line = line.push(caption(if on { "Allowed" } else { "Blocked" }).color(if on { ACCENT } else { MUTED }));
+        }
         let message = (!forced).then_some(Message::Toggle(index));
         let focused = self.focusable(&message, false);
-        button(content)
+        button(line.push(switch(amount, !forced)))
             .on_press_maybe(message)
             .width(Fill)
             .padding(S16)
@@ -818,19 +791,20 @@ impl App {
             Guard::Global => "Prism's default command, which runs the sandbox".to_owned(),
             Guard::Exposed(why) | Guard::Unreadable(why) => why.clone(),
         };
-        let label_width = theme::DETAIL_LABEL;
         let line = |label: &'a str, value: String| -> Element<'a, Message> {
-            let shown = middle(&value, mono_fits(width - label_width - S16));
-            row![small(label).color(MUTED).width(label_width), tip(mono(shown).color(SOFT), value)].into()
+            column![caption(label).color(MUTED), tip(mono(middle(&value, mono_fits(width))).color(SOFT), value)]
+                .spacing(S4)
+                .into()
         };
-        let details = column![
-            caption("Details").color(MUTED),
+        let mut details = column![
+            heading(&instance.name),
+            line("Instance folder", format!("instances/{}", instance.folder)),
             line("Settings file", self.tilde(&self.config_path)),
+            self.place(small_act(Some(theme::COPY), "Copy path", theme::secondary, Some(Message::CopyPath)), false),
             line("Sandbox script", self.tilde(&self.prism.wrapper)),
-            line("Folder", format!("instances/{}", instance.folder)),
-            row![small("Command").color(MUTED).width(label_width), small(command).color(SOFT).width(Fill)],
+            column![caption("Launch command").color(MUTED), body(command).color(SOFT)].spacing(S4),
         ]
-        .spacing(S4);
+        .spacing(S16);
         let unused = self.unused().len();
         if unused == 0 || self.locked.is_some() {
             return details.into();
@@ -839,39 +813,40 @@ impl App {
             1 => "1 entry in the settings file is for a folder that no longer exists.".to_owned(),
             n => format!("{n} entries in the settings file are for folders that no longer exist."),
         };
-        details
-            .push(
-                row![
-                    small(text).color(SOFT).width(Fill),
-                    self.place(
-                        small_act(None, "Remove unused entries…", theme::danger, Some(Message::AskRemoveUnused)),
-                        false
-                    )
-                ]
-                .spacing(S8)
-                .align_y(Center),
-            )
-            .into()
+        details = details.push(small(text).color(SOFT)).push(
+            self.place(small_act(None, "Remove unused entries…", theme::danger, Some(Message::AskRemoveUnused)), false),
+        );
+        details.into()
     }
 
     fn empty(&self) -> Element<'_, Message> {
+        if !self.prism.instances.is_empty() {
+            return container(
+                column![
+                    icon(theme::SEARCH, ICON_HEADER, MUTED),
+                    title("No matching instances"),
+                    body("Try another name or change the filter.").color(MUTED)
+                ]
+                .spacing(S12)
+                .align_x(Center),
+            )
+            .center_x(Fill)
+            .padding(S32)
+            .into();
+        }
         let folder = self.tilde(&self.home.join(".local/share/PrismLauncher/instances"));
-        center(
-            column![
-                icon(theme::SHIELD, ICON_HEADER, MUTED),
-                display("No instances yet"),
-                body(format!(
-                    "Prism Sandbox looks for them in {folder}. Create one in Prism Launcher and come back: this window refreshes when you return to it."
-                ))
-                .color(SOFT)
-                .center(),
-            ]
-            .spacing(S16)
-            .align_x(Center)
-            .max_width(theme::DIALOG_MAX),
-        )
-        .padding(S16)
-        .into()
+        let mut empty = column![
+            canvas(Landscape("home")).width(Fill).height(148),
+            display("No instances yet"),
+            body("Create or import a pack in Prism Launcher. It’ll appear here when you return.").color(SOFT),
+            mono(folder).color(MUTED),
+        ]
+        .spacing(S16);
+        if self.last.is_some() {
+            empty = empty
+                .push(self.place(act(None, "Last change to Prism", theme::secondary, Some(Message::ShowLast)), false));
+        }
+        container(container(empty).max_width(theme::DIALOG_MAX)).padding(S24).center_x(Fill).into()
     }
 
     /// A dialog frame: pinned header and buttons, a body that scrolls, sized to the window.
@@ -911,6 +886,15 @@ impl App {
 
     fn dialog<'a>(&'a self, dialog: &'a Dialog, window: Size) -> Element<'a, Message> {
         match dialog {
+            Dialog::Details => {
+                let width = theme::DIALOG_MAX.min(window.width - 2.0 * S16) - 2.0 * S24;
+                let content = match self.selected() {
+                    Some(instance) => self.details(instance, width),
+                    None => body("This instance is no longer available.").into(),
+                };
+                self.frame_dialog(ACCENT, theme::INFO, "Instance details".into(), content,
+                    vec![act(None, "Done", theme::secondary, Some(Message::CloseDialog))], window)
+            }
             Dialog::Review { plan, ticked, error } => self.review_dialog(plan, ticked, error, window),
             Dialog::Result { error } => self.result_dialog(error.as_deref(), window),
             Dialog::Reset => self.frame_dialog(
@@ -918,7 +902,7 @@ impl App {
                 CAUTION,
                 "Reset the settings file?".to_owned(),
                 body(format!(
-                    "Every instance becomes sealed: offline, silent, nothing kept. Worlds that persist today become disposable at their next launch. The broken file is kept beside the new one as {}.broken-<date>, so you can copy choices back by hand.",
+                    "This clears saved permissions for all packs. Existing worlds stay on disk, but sandboxed games start with temporary worlds, no network and no audio unless a launch command grants access. The original file is kept as {}.broken-<date>.",
                     self.tilde(&self.config_path)
                 ))
                 .color(theme::SOFT)
@@ -957,7 +941,7 @@ impl App {
         }
     }
 
-    /// Step 2 of SPEC.md §4.2: every pending change with a checkbox.
+    /// Show exactly which files will change before writing anything.
     fn review_dialog<'a>(
         &'a self,
         plan: &'a crate::prism::Plan,
@@ -996,17 +980,18 @@ impl App {
             let mut facts =
                 column![tip(mono(middle(&file, mono_fits(width - S32 - S16))).color(MUTED), file)].spacing(S4);
             if change.id != ChangeId::Script {
-                let from_to = format!("{} → {}", self.short(&change.old), self.short(&change.new));
-                facts = facts.push(mono(from_to).color(SOFT));
+                facts = facts
+                    .push(mono(format!("Now   {}", self.short(&change.old))).color(SOFT))
+                    .push(mono(format!("Next  {}", self.short(&change.new))).color(ACCENT));
             } else {
                 facts = facts.push(small(format!("Now {}; after: {}.", change.old, change.new)).color(SOFT));
             }
             if !change.effect.is_empty() {
-                facts = facts.push(small(&change.effect).color(SOFT));
+                facts = facts.push(small(self.short(&change.effect)).color(AMBER));
             }
             if !change.affects.is_empty() {
                 let names = change.affects.join(", ");
-                facts = facts.push(small(format!("Reaches {} instances: {names}.", change.affects.len())).color(SOFT));
+                facts = facts.push(small(format!("Applies to: {names}")).color(SOFT));
             }
             for (key, value) in &change.copied {
                 facts = facts.push(mono(format!("{key}={value}")).color(SOFT));
@@ -1015,7 +1000,9 @@ impl App {
                 facts = facts.push(notice(MUTED, theme::LOCK, "Needed by the commands you ticked.".to_owned()));
             }
             let left = if disabling { 0.0 } else { S32 };
-            list = list.push(column![tick, container(facts).padding(Padding { left, ..Padding::ZERO })].spacing(S4));
+            list = list
+                .push(divider())
+                .push(column![tick, container(facts).padding(Padding { left, ..Padding::ZERO })].spacing(S8));
         }
         let count = ticked.len();
         let label = format!("Make {count} change{}", if count == 1 { "" } else { "s" });
@@ -1095,6 +1082,9 @@ impl App {
         }
         let mut buttons = Vec::new();
         if !report.undo.is_empty() {
+            if let Some(reason) = self.blocked_reason() {
+                list = list.push(notice(AMBER, CAUTION, reason));
+            }
             buttons.push(act(Some(theme::UNDO), "Undo", theme::quiet, self.blocked.is_none().then_some(Message::Undo)));
         }
         buttons.push(act(None, "Done", theme::secondary, Some(Message::CloseDialog)));
