@@ -102,8 +102,14 @@ instance with something to fix.
 
 The app reads Prism's own files to tell which instance runs the sandbox. An
 instance that doesn't shows no switches, only what that means and **Sandbox
-this instance…**. Changes to Prism are listed one per item, each with a
-checkbox, its file, the old and new value and what stops running:
+this instance…**. To turn it off for just one instance, choose **Disable
+sandboxing…** on its page and confirm. Mods in that instance will have your
+full access at the next launch. The app keeps its permissions for when you
+turn sandboxing back on. The banner still counts it as not sandboxed.
+
+If the app can't read an instance's settings, it shows which file to check
+instead of offering an empty review. For changes it can make, the review
+shows the file, the old and new value and what stops running:
 
 ![The review: one change ticked for this instance, another left for later](docs/settings-app-review.png)
 
@@ -121,8 +127,8 @@ checkbox, its file, the old and new value and what stops running:
 - The app only changes `WrapperCommand` (plus the three lines above for an
   instance given its own command). The first time it changes a file, it leaves
   a copy beside it ending in `.prism-sandbox.bak`.
-- While Prism runs, these buttons are disabled: Prism rewrites its files when
-  it exits. Your permissions stay editable.
+- You can review changes while Prism runs. Close Prism before confirming or
+  undoing them: it rewrites its files on exit. Permissions stay editable.
 
 The result lists what changed and offers **Undo**, which puts back the exact
 previous lines. "Last change to Prism" on an instance's page reopens it until
@@ -135,7 +141,9 @@ only the installed script.
 
 Every action works from the keyboard: Tab and Shift+Tab move, Enter and Space
 press, the arrow keys move through the list, Ctrl+F searches and Esc closes a
-dialog or clears the search. The window works down to 480×480; below 720 wide
+dialog or clears the search. Use **Ctrl++** or **Ctrl+-** to zoom and
+**Ctrl+0** to reset, or use the Zoom row under the list. Zoom lasts until
+you quit. The window works down to 480×480; below 720 wide
 the list and the instance's page take turns.
 
 Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
