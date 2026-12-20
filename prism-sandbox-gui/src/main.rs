@@ -162,6 +162,7 @@ enum Message {
     FocusSearch,
     /// A mouse button went down: keyboard focus is no longer shown.
     Pointer,
+    Zoom(i8),
 }
 
 /// Whether two focus targets are the same control. A checkbox's message
@@ -182,6 +183,8 @@ enum Origin {
     Instance(String),
     /// The script banner: the script alone.
     Script,
+    /// Explicit opt-out, never part of a pending repair.
+    Disable(String),
 }
 
 enum Dialog {
@@ -235,6 +238,8 @@ struct App {
     filter: Filter,
     /// In a narrow window, the selected instance's page is shown instead of the list.
     page_open: bool,
+    /// Tenths of the desktop scale, for this session.
+    zoom: i8,
     /// Pending changes to Prism, worked out on every refresh.
     plan: Plan,
     /// Why changes to Prism can't be made now.
@@ -272,11 +277,12 @@ impl App {
             failure: None,
             notice: None,
             selected: prism.instances.first().map(|instance| instance.folder.clone()),
+            plan: prism::pending(home, &prism, None),
             prism,
             search: String::new(),
             filter: Filter::All,
             page_open: false,
-            plan: prism::plan(home),
+            zoom: 10,
             blocked: None,
             dialog: None,
             last: None,
@@ -293,7 +299,8 @@ impl App {
         app.blocked = prism::blocked(home, &app.proc);
         // Start where there is something to fix.
         let fix = app.prism.instances.iter().find(|instance| {
-            matches!(instance.guard, prism::Guard::Exposed(_)) || !app.plan.for_instance(&instance.folder).is_empty()
+            matches!(instance.guard, prism::Guard::Exposed(_) | prism::Guard::Unreadable(_))
+                || !app.plan.for_instance(&instance.folder).is_empty()
         });
         if let Some(instance) = fix {
             app.selected = Some(instance.folder.clone());
@@ -421,16 +428,21 @@ impl App {
     /// Opens the review with the changes `origin` asks for ticked.
     fn review(&mut self, origin: Origin) {
         self.refresh();
-        if self.locked.is_some() || self.blocked.is_some() {
+        if self.locked.is_some() || matches!(self.blocked, Some(Blocked::Path(_))) {
             return;
         }
-        let plan = prism::plan(&self.home);
+        let plan = match &origin {
+            Origin::Disable(folder) => prism::pending(&self.home, &self.prism, Some(folder)),
+            _ => self.plan.clone(),
+        };
         let ticked = match origin {
-            Origin::All => plan.all(),
+            Origin::All | Origin::Disable(_) => plan.all(),
             Origin::Instance(folder) => plan.for_instance(&folder),
             Origin::Script => plan.script(),
         };
-        self.open(Dialog::Review { plan, ticked, error: None });
+        if !ticked.is_empty() {
+            self.open(Dialog::Review { plan, ticked, error: None });
+        }
     }
 
     /// Makes the ticked changes: settings file first, then Prism's files.
@@ -450,7 +462,20 @@ impl App {
             return reopen(self, plan, ticked, "The settings file is broken. Fix it before changing Prism.");
         }
         // Prism's files may have changed while the review was open.
-        let fresh = prism::plan(&self.home);
+        let fresh = match ticked.as_slice() {
+            [ChangeId::Disable(folder)] => {
+                let fresh = prism::pending(&self.home, &Prism::read(&self.home), Some(folder));
+                if fresh.changes != plan.changes {
+                    self.close();
+                    self.refresh();
+                    self.notice =
+                        Some("Prism's files changed. Nothing was disabled. Review the instance again.".into());
+                    return;
+                }
+                fresh
+            }
+            _ => prism::plan(&self.home),
+        };
         if ticked.iter().any(|id| plan.get(id) != fresh.get(id)) {
             let ticked = ticked.into_iter().filter(|id| fresh.get(id).is_some()).collect();
             return reopen(self, fresh, ticked, "Prism's files changed since this list was made. Check it again.");
@@ -468,6 +493,7 @@ impl App {
                 return reopen(self, plan, ticked, &format!("{error} Nothing in Prism was changed."));
             }
         }
+        self.change_bar = None;
         self.last = Some(prism::apply(&self.home, &plan, &ticked));
         self.dialog = Some(Dialog::Result { error: None });
         self.refresh();
@@ -495,8 +521,10 @@ impl App {
         if self.dialog.is_none() {
             self.opener = self.focus.take();
         }
-        // A confirm for something that removes data starts on Cancel.
-        if matches!(dialog, Dialog::Reset | Dialog::RemoveUnused) {
+        // Removing protection or data always starts on Cancel.
+        if matches!(dialog, Dialog::Reset | Dialog::RemoveUnused)
+            || matches!(&dialog, Dialog::Review { ticked, .. } if matches!(&ticked[..], [ChangeId::Disable(_)]))
+        {
             self.focus = Some(Message::CloseDialog);
         }
         self.dialog = Some(dialog);
@@ -569,6 +597,14 @@ impl App {
 
     /// The keyboard map of DESIGN.md §9.
     fn key(&mut self, key: Key, modifiers: Modifiers, captured: bool) {
+        if modifiers.command() {
+            match key.as_ref() {
+                Key::Character("+" | "=") => return self.update(Message::Zoom(1)),
+                Key::Character("-") => return self.update(Message::Zoom(-1)),
+                Key::Character("0") => return self.update(Message::Zoom(0)),
+                _ => {}
+            }
+        }
         let targets = self.targets.borrow().clone();
         let position = self.focus.as_ref().and_then(|focus| targets.iter().position(|(target, _)| same(target, focus)));
         // The neighbours of the focused control that are of its own kind, like list rows.
@@ -652,7 +688,7 @@ impl App {
 
     fn refresh(&mut self) {
         self.prism = Prism::read(&self.home);
-        self.plan = prism::plan(&self.home);
+        self.plan = prism::pending(&self.home, &self.prism, None);
         self.blocked = prism::blocked(&self.home, &self.proc);
         if self.changed_on_disk() {
             self.load();
@@ -665,6 +701,7 @@ impl App {
 
     fn update(&mut self, message: Message) {
         match message {
+            Message::Zoom(step) => self.zoom = if step == 0 { 10 } else { (self.zoom + step).clamp(7, 15) },
             Message::Back => self.page_open = false,
             Message::Select(folder) => {
                 if self.selected.as_ref() != Some(&folder) {
@@ -792,9 +829,7 @@ fn timestamp(seconds: u64) -> String {
 /// Why changes to Prism can't be made, in a sentence for a disabled button.
 fn blocked_text(blocked: &Blocked) -> String {
     match blocked {
-        Blocked::Running => {
-            "Close Prism Launcher first. It rewrites these files when it exits, which would undo the change.".to_owned()
-        }
+        Blocked::Running => "Close Prism Launcher before confirming. It rewrites these files when it exits.".to_owned(),
         Blocked::Path(why) => why.clone(),
     }
 }
@@ -830,6 +865,7 @@ fn main() -> iced::Result {
             ..Default::default()
         })
         .theme(|_: &App| theme::theme())
+        .scale_factor(|app| f32::from(app.zoom) / 10.0)
         .subscription(App::subscription)
         .run()
 }
@@ -1076,17 +1112,21 @@ mod tests {
     }
 
     #[test]
-    fn while_prism_runs_changes_to_it_are_disabled_but_permissions_are_not() {
+    fn while_prism_runs_review_and_permissions_work_but_confirmation_cannot_write() {
         let (root, mut app) = setup(None);
         fs::write(prism_file(&root, "prismlauncher.cfg"), "[General]\n").unwrap();
         fs::create_dir_all(root.path().join("proc/42")).unwrap();
         fs::write(root.path().join("proc/42/comm"), "prismlauncher\n").unwrap();
         app.update(Message::Refresh);
 
-        assert!(try_click(&mut app, "Sandbox this instance…"));
-        assert!(app.dialog.is_none());
-        app.update(Message::Review(Origin::All));
-        assert!(app.dialog.is_none());
+        click(&mut app, "Sandbox this instance…");
+        assert!(matches!(app.dialog, Some(Dialog::Review { .. })));
+        click(&mut app, "Make 2 changes");
+        assert!(app.last.is_none());
+        app.update(Message::Confirm);
+        assert!(matches!(app.dialog, Some(Dialog::Review { error: Some(_), .. })));
+        assert_eq!(read(&root, "instances/ATM10/instance.cfg"), "[General]\nname=All the Mods 10\n");
+        click(&mut app, "Cancel");
 
         fs::write(
             prism_file(&root, "prismlauncher.cfg"),
@@ -1153,6 +1193,108 @@ mod tests {
         press(&mut app, Key::Named(Named::Escape), Modifiers::empty());
         assert!(app.dialog.is_none());
         assert_eq!(app.focus, Some(review));
+    }
+
+    #[test]
+    fn zoom_buttons_and_shortcuts_share_the_same_scale() {
+        let (_root, mut app) = setup(None);
+        click(&mut app, "+");
+        assert_eq!(app.zoom, 11);
+        click(&mut app, "110%");
+        click(&mut app, "−");
+        assert_eq!(app.zoom, 9);
+        for (key, expected) in [("=", 10), ("+", 11), ("-", 10), ("-", 9), ("0", 10)] {
+            press(&mut app, Key::Character(key.into()), Modifiers::CTRL);
+            assert_eq!(app.zoom, expected);
+        }
+    }
+
+    #[test]
+    fn unreadable_is_not_an_exposure_or_an_empty_review() {
+        let (root, mut app) = setup(None);
+        let launcher = prism_file(&root, "instances");
+        fs::create_dir_all(launcher.join("broken/instance.cfg")).unwrap();
+        fs::write(launcher.join("instgroups.json"), "{}").unwrap();
+        for pack in ["B", "C", "D"] {
+            fs::create_dir(launcher.join(pack)).unwrap();
+            fs::write(launcher.join(pack).join("instance.cfg"), "[General]\n").unwrap();
+        }
+        click(&mut app, "Install the sandbox…");
+        click(&mut app, "Make 1 change");
+        click(&mut app, "Done");
+        assert_eq!(app.prism.instances.len(), 5);
+        assert_eq!(app.prism.exposed(), 0);
+        assert!(try_click(&mut app, "Can't verify sandboxing"));
+        assert!(!try_click(&mut app, "Review 0 changes…"));
+        assert!(!try_click(&mut app, "All 5 sandboxed"));
+        app.update(Message::Review(Origin::All));
+        assert!(app.dialog.is_none());
+
+        fs::write(launcher.join("B/instance.cfg"), "OverrideCommands=true\nWrapperCommand=\n").unwrap();
+        app.update(Message::Refresh);
+        assert_eq!(app.prism.exposed(), 1);
+        click(&mut app, "Review 1 change…");
+        click(&mut app, "Make 1 change");
+        assert_eq!(app.prism.exposed(), 0);
+        assert!(launcher.join("broken/instance.cfg").is_dir());
+    }
+
+    #[test]
+    fn disable_is_explicit_local_reversible_and_keeps_hooks_and_permissions() {
+        let (root, mut app) = setup(None);
+        let global = format!("{}PreLaunchCommand=echo hi\n", read(&root, "prismlauncher.cfg"));
+        let file = "instances/ATM10/instance.cfg";
+        let before = "[General]\nname=All the Mods 10\nPostExitCommand=dormant\n";
+        fs::write(prism_file(&root, file), before).unwrap();
+        fs::write(prism_file(&root, "prismlauncher.cfg"), &global).unwrap();
+        fs::create_dir(prism_file(&root, "instances/B")).unwrap();
+        fs::write(prism_file(&root, "instances/B/instance.cfg"), "[General]\n").unwrap();
+        app.update(Message::Refresh);
+        click(&mut app, "Network");
+        click(&mut app, "Disable sandboxing…");
+        press(&mut app, Key::Named(Named::Enter), Modifiers::empty());
+        assert!(app.dialog.is_none());
+        assert_eq!(read(&root, file), before);
+
+        click(&mut app, "Disable sandboxing…");
+        click(&mut app, "Disable sandboxing");
+        assert_eq!(
+            read(&root, file),
+            "[General]\nname=All the Mods 10\nOverrideCommands=true\nWrapperCommand=\nPreLaunchCommand=echo hi\n"
+        );
+        assert_eq!(read(&root, "prismlauncher.cfg"), global);
+        assert_eq!(read(&root, "instances/B/instance.cfg"), "[General]\n");
+        assert!(!app.prism.wrapper.exists());
+        assert_eq!(app.prism.exposed(), 1);
+        click(&mut app, "Undo");
+        assert_eq!(read(&root, file), before);
+        click(&mut app, "Done");
+
+        let own = format!(
+            "OverrideCommands=true\nWrapperCommand={} --audio\nPostExitCommand=echo bye\n",
+            app.prism.wrapper.display()
+        );
+        fs::write(prism_file(&root, file), &own).unwrap();
+        app.update(Message::Refresh);
+        click(&mut app, "Disable sandboxing…");
+        click(&mut app, "Disable sandboxing");
+        assert_eq!(read(&root, file), "OverrideCommands=true\nWrapperCommand=\nPostExitCommand=echo bye\n");
+        click(&mut app, "Done");
+        click(&mut app, "Sandbox this instance…");
+        click(&mut app, "Make 2 changes");
+        assert_eq!(app.selected().unwrap().guard, prism::Guard::Own);
+        assert_eq!(app.selected_granted(), Options::new(false, true, true));
+        assert_eq!(read(&root, "prismlauncher.cfg"), global);
+    }
+
+    #[test]
+    fn disabling_stops_if_prism_changes_the_command_during_review() {
+        let (root, mut app) = setup(None);
+        click(&mut app, "Disable sandboxing…");
+        fs::write(prism_file(&root, "prismlauncher.cfg"), "[General]\nWrapperCommand=other\n").unwrap();
+        click(&mut app, "Disable sandboxing");
+        assert!(app.last.is_none());
+        assert_eq!(read(&root, "instances/ATM10/instance.cfg"), "[General]\nname=All the Mods 10\n");
     }
 
     #[test]

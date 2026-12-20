@@ -206,6 +206,10 @@ Rules:
 
 - One scroll region per pane. Only the banner is pinned. No footer bar.
 - No fixed heights on anything that holds text.
+- A Zoom row at the bottom of the list uses small secondary buttons for
+  minus, the current percentage (reset), and plus. Each has a shortcut
+  tooltip. In Narrow the list header scrolls with the rows to leave room.
+  All breakpoints and sizes use logical pixels after zoom.
 - A text block is never narrower than 160. If it would be, the row becomes a
   column.
 - File paths truncate in the middle and show the full path in a tooltip.
@@ -251,6 +255,7 @@ Vocabulary. Use these words and no synonyms:
 - Every action works from the keyboard: Tab and Shift+Tab move focus, Enter
   and Space activate, arrow keys move in the list and in segmented controls,
   Esc closes a dialog or clears the search, Ctrl+F focuses the search.
+  Ctrl++ or Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 resets zoom.
 - Focus is always visible and never lost: closing a dialog returns focus to
   the control that opened it.
 - Colour is never the only signal (§1).

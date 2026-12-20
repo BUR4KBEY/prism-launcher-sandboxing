@@ -22,11 +22,12 @@ Three things, nothing else:
    in the `instance.cfg` of instances that have "override commands" on. The
    one exception is "Give this instance its own command" (§4.2), which also
    sets `OverrideCommands`, `PreLaunchCommand` and `PostExitCommand` in that
-   one `instance.cfg`. No other line or file of Prism is touched. [Keep]
+   one `instance.cfg`. This also applies when disabling sandboxing for an
+   instance that inherits Prism's default command. [Target]
 
 Not managed: Prism accounts, Java, pre-launch and post-exit commands, the
-"override commands" switch (except as above), resource limits, removing the
-sandbox.
+"override commands" switch (except as above), resource limits, uninstalling
+the sandbox script.
 
 ## 2. Words
 
@@ -144,6 +145,14 @@ change, which changes every instance without its own command.
 **[Current]** One button, "Apply to Prism", runs everything at once with no
 review and no undo. The result dialog appears after the files are written.
 
+**[Target]** A sandboxed instance offers **Disable sandboxing…**. This
+opens a separate danger confirmation with Cancel focused, never a checkbox
+in the repair list. It clears only this instance's command. If inherited,
+give the instance its own command and copy the hooks as above. Keep its
+permissions, moving any flags into the settings file first. The normal
+backup, recheck, result and Undo rules apply. It now counts as not
+sandboxed and offers **Sandbox this instance…**.
+
 ### 4.3 Pending-change indicators [Target]
 
 - List row: a small caution or danger badge when that instance has a pending
@@ -160,20 +169,22 @@ review and no undo. The result dialog appears after the files are written.
 | Reset the settings file | "Move it aside": one click, renames to `instances.json.broken`, replacing an older one | Confirm dialog that says every instance becomes sealed. Backup name carries a timestamp |
 | Settings file changed by something else | Ignored, later overwritten | Reloaded on focus and before every write (§4.1) |
 | Saving fails | Screen shows the new value, error in the footer | Screen keeps the old value. Error banner with "Try again" |
-| Prism is running | Found out only after pressing "Apply": refusal dialog | Checked on every refresh. Buttons that change Prism are disabled with the reason. Permissions stay editable |
+| Prism is running | Found out only after pressing "Apply": refusal dialog | Review stays available. Confirm and Undo are disabled with the reason until Prism closes and the window refreshes. Permissions stay editable |
 | Prism's files unreadable | Red banner with the error | Same |
 | No Prism settings found | Refusal dialog after pressing "Apply" | Banner says Prism must be started once. No button that cannot work |
 | Home path needs quoting | Refusal dialog with hand-install steps | Same text, shown as a banner, no "Try again" |
 | Instance not sandboxed | Page shows working "Sealed" switches and a lit "Locked down" preset | No switches. One card: what it means, why, and "Sandbox this instance…". Stored permissions shown read-only as "Once sandboxed: …" |
 | Flags in an instance's command | That switch is disabled, labelled `OPEN BY --flag`. Fix is the global "Apply" | Switch disabled, reason in plain words, "Move into the app…" for that instance |
 | Instance has its own pre-launch or post-exit command | Caution note | Same note. No action: the app does not edit those |
-| An `instance.cfg` can't be read | Instance silently missing from the list | Listed as "Can't be read" with the error |
+| An `instance.cfg` can't be read | Instance silently missing from the list | Listed as "Can't be read", not counted as not sandboxed. Show the file to check, never offer an empty review |
 | Settings for a folder that no longer exists | Kept in the file, never shown | Kept. Details section shows the count and "Remove unused entries…" |
 
 ## 6. Screens
 
 ### Main window
 
+- **Zoom**: scale the whole app for this session in 10% steps from 70%
+  to 150%. Start at 100%. Use the list controls or keyboard. [Target]
 - **Instance list**: search (name and folder), filter (All / Open / Not
   sandboxed), rows sorted by name. [Keep] Natural sort, so "Pack 2" comes
   before "Pack 10". [Target]
