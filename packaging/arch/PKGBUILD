@@ -1,7 +1,7 @@
 # Builds the checkout this file lives in: the repository is private, so there
 # is no source tarball to download. Run `makepkg -si` from this directory.
 pkgname=prism-sandbox
-pkgver=0.3.0 # keep in step with prism-sandbox-gui/Cargo.toml
+pkgver=0.4.0 # keep in step with prism-sandbox-gui/Cargo.toml
 pkgrel=1
 pkgdesc='Bubblewrap sandbox for Prism Launcher, with a settings app'
 arch=('x86_64')
