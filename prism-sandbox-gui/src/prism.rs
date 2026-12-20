@@ -38,6 +38,8 @@ pub enum Guard {
     Own,
     /// Launches without the sandbox. The text says why.
     Exposed(String),
+    /// The command is unknown, not necessarily missing.
+    Unreadable(String),
 }
 
 #[derive(Clone, Debug)]
@@ -53,8 +55,6 @@ pub struct Instance {
     pub hooks: bool,
     /// "Override commands" is on: the instance runs its own command.
     pub own: bool,
-    /// Its `instance.cfg` exists but can't be read, so nothing is known about it.
-    pub unreadable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,12 +111,11 @@ impl Prism {
                         return Some(Instance {
                             meta: String::new(),
                             name: folder.clone(),
-                            guard: Guard::Exposed(format!("Its instance.cfg can't be read: {err}.")),
+                            guard: Guard::Unreadable(format!("Its instance.cfg can't be read: {err}.")),
                             folder,
                             flags: Options::default(),
                             hooks: false,
                             own: false,
-                            unreadable: true,
                         });
                     }
                 };
@@ -135,16 +134,7 @@ impl Prism {
                 };
                 let name = Some(value(&cfg, "name")).filter(|name| !name.is_empty()).unwrap_or_else(|| folder.clone());
                 let hooks = own && [PRE, POST].iter().any(|key| !value(&cfg, key).is_empty());
-                Some(Instance {
-                    meta: pack_meta(&entry.path()),
-                    folder,
-                    name,
-                    guard,
-                    flags,
-                    hooks,
-                    own,
-                    unreadable: false,
-                })
+                Some(Instance { meta: pack_meta(&entry.path()), folder, name, guard, flags, hooks, own })
             })),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => error = Some(format!("Cannot read {}: {err}", root.join("instances").display())),
@@ -349,13 +339,18 @@ pub enum ChangeId {
     Adopt(String),
     /// Its command is the script plus flags: move the flags into the app.
     MoveFlags(String),
+    /// Only ever offered from the selected instance, never from the banner.
+    Disable(String),
 }
 
 impl ChangeId {
     /// The instance folder this change is for, if it is for one.
     pub fn folder(&self) -> Option<&str> {
         match self {
-            ChangeId::Own(folder) | ChangeId::Adopt(folder) | ChangeId::MoveFlags(folder) => Some(folder),
+            ChangeId::Own(folder)
+            | ChangeId::Adopt(folder)
+            | ChangeId::MoveFlags(folder)
+            | ChangeId::Disable(folder) => Some(folder),
             ChangeId::Script | ChangeId::Default => None,
         }
     }
@@ -390,7 +385,8 @@ pub enum Blocked {
     Running,
 }
 
-/// The changes that would make every instance launch through the sandbox.
+/// The changes offered together in one review.
+#[derive(Clone)]
 pub struct Plan {
     pub changes: Vec<Change>,
     /// Whether the installed script can't run, so command changes need it installed.
@@ -430,16 +426,38 @@ fn names_flags(flags: Options) -> String {
     names.iter().filter(|(on, _)| *on).map(|(_, flag)| *flag).collect::<Vec<_>>().join(" ")
 }
 
+/// Prism stops inheriting both hooks when an instance gets its own command.
+/// Clear dormant hooks too, so turning on the override never revives them.
+fn adopt(change: &mut Change, global: &str) {
+    change.lines.insert(0, (OVERRIDE, Some(format!("{OVERRIDE}=true"))));
+    for key in [PRE, POST] {
+        let raw = raw_value(global, key);
+        change.lines.push((key, (!raw.is_empty()).then(|| format!("{key}={raw}"))));
+        if !raw.is_empty() {
+            change.copied.push((key, raw));
+        }
+    }
+    if !change.effect.is_empty() {
+        change.effect.push(' ');
+    }
+    change.effect += "Turns on \"override commands\" and copies Prism's pre-launch and post-exit commands. \
+                      Later edits to those global commands will not reach this instance.";
+}
+
 /// Works out every pending change. Reads the files again, so it is current.
 pub fn plan(home: &Path) -> Plan {
-    let prism = Prism::read(home);
+    pending(home, &Prism::read(home), None)
+}
+
+/// Disabling is a separate, explicit request. Never mix it with repairs.
+pub fn pending(home: &Path, prism: &Prism, disable: Option<&str>) -> Plan {
     let script_required = prism.installed == Installed::Missing || !is_executable(&prism.wrapper);
     let mut changes = Vec::new();
     let Ok(command) = command(home) else {
         return Plan { changes, script_required };
     };
     let root = home.join(".local/share/PrismLauncher");
-    if prism.installed != Installed::Current {
+    if disable.is_none() && prism.installed != Installed::Current {
         let (title, old) = match prism.installed {
             Installed::Missing => ("Install the sandbox script", "missing"),
             _ => ("Update the sandbox script", "another version"),
@@ -460,8 +478,12 @@ pub fn plan(home: &Path) -> Plan {
     let cfg = root.join("prismlauncher.cfg");
     let global_text = fs::read_to_string(&cfg).unwrap_or_default();
     let global = value(&global_text, KEY);
-    let inheriting: Vec<&Instance> = prism.instances.iter().filter(|instance| !instance.own).collect();
-    if prism.configured && global != command {
+    if disable.is_none() && prism.configured && global != command {
+        let inheriting: Vec<_> = prism
+            .instances
+            .iter()
+            .filter(|instance| !instance.own && !matches!(instance.guard, Guard::Unreadable(_)))
+            .collect();
         let global_flags = match &prism.global {
             Wrap::Sandbox(flags) => *flags,
             _ => Options::default(),
@@ -493,8 +515,11 @@ pub fn plan(home: &Path) -> Plan {
         });
     }
     for instance in &prism.instances {
+        if disable.is_some_and(|folder| folder != instance.folder) || matches!(instance.guard, Guard::Unreadable(_)) {
+            continue;
+        }
         let path = root.join("instances").join(&instance.folder).join("instance.cfg");
-        let text = fs::read_to_string(&path).unwrap_or_default();
+        let Ok(text) = fs::read_to_string(&path) else { continue };
         let own_command = value(&text, KEY);
         let base = |id, title: &str, old: String, effect: String| Change {
             id,
@@ -508,8 +533,30 @@ pub fn plan(home: &Path) -> Plan {
             moves: Vec::new(),
             lines: vec![(KEY, Some(format!("{KEY}={command}")))],
         };
+        if disable.is_some() {
+            let old = if instance.own { &own_command } else { &global };
+            if !matches!(classify(old, &command), Wrap::Sandbox(_)) {
+                continue;
+            }
+            let mut change = base(
+                ChangeId::Disable(instance.folder.clone()),
+                "Disable sandboxing",
+                old.clone(),
+                "At the next launch, mods in this instance can reach everything you can, including your home folder and SSH keys.".to_owned(),
+            );
+            change.new = "empty".into();
+            change.lines = vec![(KEY, Some(format!("{KEY}=")))];
+            if !instance.own {
+                adopt(&mut change, &global_text);
+            }
+            if instance.flags != Options::default() {
+                change.moves.push((instance.folder.clone(), instance.flags));
+                change.effect += " The app keeps the permissions from this command for when you sandbox it again.";
+            }
+            changes.push(change);
+            break;
+        }
         match (&instance.guard, instance.own) {
-            _ if instance.unreadable => {}
             (Guard::Exposed(_), true) => {
                 let effect = if own_command.is_empty() {
                     String::new()
@@ -524,33 +571,18 @@ pub fn plan(home: &Path) -> Plan {
                 ));
             }
             (Guard::Exposed(_), false) => {
-                let copied: Vec<_> = [PRE, POST]
-                    .into_iter()
-                    .map(|key| (key, raw_value(&global_text, key)))
-                    .filter(|(_, raw)| !raw.is_empty())
-                    .collect();
-                let mut effect = "Turns on \"override commands\" for this instance in Prism.".to_owned();
-                if !global.is_empty() {
-                    effect += &format!(" \"{global}\" will no longer run for it.");
-                }
-                if !copied.is_empty() {
-                    effect += " Prism's global pre-launch and post-exit commands are copied into it, because Prism \
-                               skips them for an instance with its own commands. Later edits to the global \
-                               commands will not reach this instance.";
-                }
+                let effect = if global.is_empty() {
+                    String::new()
+                } else {
+                    format!("\"{global}\" will no longer run for this instance.")
+                };
                 let mut change = base(
                     ChangeId::Adopt(instance.folder.clone()),
                     "Give this instance its own command",
                     format!("Prism's default command ({})", shown(&global)),
                     effect,
                 );
-                change.lines =
-                    vec![(OVERRIDE, Some(format!("{OVERRIDE}=true"))), (KEY, Some(format!("{KEY}={command}")))];
-                for key in [PRE, POST] {
-                    let raw = raw_value(&global_text, key);
-                    change.lines.push((key, (!raw.is_empty()).then(|| format!("{key}={raw}"))));
-                }
-                change.copied = copied;
+                adopt(&mut change, &global_text);
                 changes.push(change);
             }
             (Guard::Own, _) if instance.flags != Options::default() => {
@@ -733,6 +765,7 @@ pub fn apply(home: &Path, plan: &Plan, ticked: &[ChangeId]) -> Report {
                         ChangeId::MoveFlags(_) => {
                             format!("Its flags moved into the app. It was \"{}\"", change.old)
                         }
+                        ChangeId::Disable(_) => "Now launches without the sandbox".to_owned(),
                         _ => format!("Now runs the sandbox. It was {}", quoted(&change.old)),
                     };
                     Row { outcome: Outcome::Changed, what, detail }
@@ -1002,9 +1035,9 @@ mod tests {
         fs::write(home.path().join(".local/share/PrismLauncher/instances/instgroups.json"), "{}").unwrap();
         let status = Prism::read(home.path());
         let broken = status.instances.iter().find(|instance| instance.folder == "broken").unwrap();
-        assert!(broken.unreadable && matches!(&broken.guard, Guard::Exposed(why) if why.contains("can't be read")));
+        assert!(matches!(&broken.guard, Guard::Unreadable(why) if why.contains("can't be read")));
         assert!(status.instances.iter().all(|instance| instance.folder != "instgroups.json"));
-        assert_eq!(status.exposed(), 2);
+        assert_eq!(status.exposed(), 1);
         assert!(plan(home.path()).get(&ChangeId::Adopt("broken".into())).is_none());
     }
 
