@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """Prism Launcher wrapper for Arch Linux x86-64.
 
-Default: no network, no audio, no existing worlds, and every game write is
-discarded on exit. Use it as Prism's "Wrapper command".
+Default: no network, no audio, no existing worlds, and every game write except
+options.txt is discarded on exit. Use it as Prism's "Wrapper command".
 """
 
 import argparse
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -177,6 +178,20 @@ def directory(path):
     return str(path)
 
 
+def settings_file(path):
+    # Bound writable into the game, so it must exist first. A link could point
+    # the bind at any file the user can write, such as ~/.bashrc, and a modpack
+    # archive can carry one, so only a plain file with no other names is accepted.
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    except FileExistsError:
+        pass
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SystemExit(f'Expected a plain file, not a link: {path}')
+    return str(path)
+
+
 def base_sandbox():
     home = Path.home()
     cmd = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
@@ -305,6 +320,7 @@ def main():
     for key, value in instance_options(instance.name).items():
         setattr(args, key, getattr(args, key) or value)
     directory(game)
+    options = settings_file(game / 'options.txt')
     saves = game / 'saves'
     if args.keep_saves or saves.is_symlink():
         directory(saves)
@@ -319,8 +335,10 @@ def main():
     for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
         if path.parent != instance or path.exists():
             cmd.extend(['--ro-bind', directory(path), str(path)])
-    # Game writes go to a tmpfs. The saves directory is the only optional exception.
-    cmd.extend(['--overlay-src', str(game), '--tmp-overlay', str(game)])
+    # Game writes go to a tmpfs. options.txt, the game's own settings, always
+    # persists. It holds key:value pairs the game reads, nothing it runs. The
+    # saves directory is the only optional exception.
+    cmd.extend(['--overlay-src', str(game), '--tmp-overlay', str(game), '--bind', options, options])
     if args.keep_saves:
         cmd.extend(['--bind', str(saves), str(saves)])
     else:
