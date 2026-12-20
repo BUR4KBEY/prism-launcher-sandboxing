@@ -84,37 +84,50 @@ On another distribution, install [Rust](https://rustup.rs/) and run
 
 ### With the settings app
 
-Close Prism Launcher, open the app and press **Review 2 changes…** in the
-instance list or on the empty setup screen. In a narrow window, press
-**Back** to return to the list. The first review ticks two changes: install the
+Close Prism Launcher, open the app and press **Review 2 changes…** on the
+setup banner. The first review ticks two changes: install the
 sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's default
 command. Nothing is written until you press **Make 2 changes**. That is the
 whole setup.
 
 ![The settings app with eight instances, one of them not sandboxed](docs/settings-app.png)
 
-Use **Online** to find sandboxed packs configured to reach the network, or
-**No sandbox** to find those running without protection. Search by name or
-folder. Each pack’s landscape repeats in the editor so you can tell which
-one you’re changing. The line below its name lists its permissions.
+Compare worlds, network and sound access across packs. Click a state to
+propose a change, or click a pack name for details. Search by name, folder,
+Minecraft version or loader. Filters show saved access until you save again.
 
-Choose a play profile or change individual permissions. **Locked down**
+**To revoke microphone access across packs:**
+
+1. Choose **Mic access**, then **Select all** or tick just the packs you want.
+2. Choose **Edit…** and **Muted**. This also turns off game sound. World
+   and network access stay as they were.
+3. Choose **Review access…** (**Ctrl+S**). Check the changes, including
+   any hidden by filters, then **Save changes**. They apply next launch.
+   **Undo** or **Ctrl+Z** restores the last saved batch.
+
+![Reviewing permission changes for multiple packs](docs/settings-app-access.png)
+
+Changes stay unsaved until you confirm. Click a changed cell again to
+reverse it, or **Discard** to drop the whole draft. Changing the search or
+filter clears the selection, not the draft. If another app changes the
+settings or pack list, Prism Sandbox reloads and clears stale edits.
+
+For a play profile, click a pack name or edit a selection. **Locked down**
 starts offline, silent and with temporary worlds. Game and mod settings
 still persist. **Singleplayer** keeps worlds and enables sound and microphone
 access. **Multiplayer** also allows network access, including local services.
 Switching off **Keep worlds** doesn’t delete existing worlds. They’re hidden
 until you turn it back on.
 
-Changes save immediately and take effect at the next launch. Use **Undo**
-or **Ctrl+Z** before changing another setting or selecting another pack.
-A lock means Prism’s launch command grants that permission. Choose **Move
-into the app…** to review moving it to the settings file.
+A lock means Prism’s launch command grants that permission. Open the pack
+and choose **Move into the app…** to review moving it to the settings file.
+Save or discard pending edits before changing Prism.
 
 The app reads Prism's own files to tell which instance runs the sandbox. An
 instance that doesn't shows what mods can reach now and previews the
-permissions it would have after **Sandbox this instance…**.
-To turn it off for just one instance, choose **Disable
-sandboxing…** on its page and confirm. Mods in that instance will have your
+permissions it would have after **Protect…**.
+To turn it off for just one instance, click its name, choose **Disable
+sandboxing…** and confirm. Mods in that instance will have your
 full access at the next launch. The app keeps its permissions for when you
 turn sandboxing back on. The list still counts it as not sandboxed.
 
@@ -124,8 +137,8 @@ shows the file, the old and new value and what stops running:
 
 ![The review: one change ticked for this instance, another left for later](docs/settings-app-review.png)
 
-- Review from the list ticks every pending change; an instance's page ticks only its
-  own. Unticked changes stay in the list of things to fix.
+- Review from the banner selects pending repairs. **Protect…** selects just
+  that pack and any required script. Unticked repairs remain available.
 - An instance on Prism's default command can be sandboxed alone: the app turns
   "override commands" on for it and copies Prism's global pre-launch and
   post-exit commands into it, because Prism skips those for an instance with
@@ -142,7 +155,7 @@ shows the file, the old and new value and what stops running:
   undoing them: it rewrites its files on exit. Permissions stay editable.
 
 The result lists what changed and offers **Undo**, which puts back the exact
-previous lines. **Last change to Prism** in the library reopens it until
+previous lines. **Prism history** reopens the latest result until
 the app quits:
 
 ![The result of the change, with Undo](docs/settings-app-result.png)
@@ -153,9 +166,8 @@ only the installed script.
 Every action works from the keyboard: Tab and Shift+Tab move, Enter and Space
 press, the arrow keys move through the list, Ctrl+F searches and Esc closes a
 dialog or clears the search. Use **Ctrl++** or **Ctrl+-** to zoom and
-**Ctrl+0** to reset, or use the Zoom row under the list. Zoom lasts until
-you quit. The window works down to 480×480; below 720 wide
-the list and the instance's page take turns.
+**Ctrl+0** to reset. Zoom lasts until you quit. The window works down to
+480×480; in narrow windows the controls move below each pack’s name.
 
 Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
 `$XDG_CONFIG_HOME/prism-sandbox/`), keyed by the instance's folder name. The
