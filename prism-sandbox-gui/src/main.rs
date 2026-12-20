@@ -124,6 +124,8 @@ enum Message {
     Preset(Options),
     Search(String),
     Filter(Filter),
+    /// Narrow windows: from an instance's page back to the list.
+    Back,
     Apply,
     CloseDialog,
     /// The window got focus: Prism or an editor may have changed the files.
@@ -160,6 +162,8 @@ struct App {
     selected: Option<String>,
     search: String,
     filter: Filter,
+    /// In a narrow window, the selected instance's page is shown instead of the list.
+    page_open: bool,
     dialog: Option<Result<Vec<Step>, Refusal>>,
     /// One per permission, for the selected instance. They drive the switches and the seal.
     switches: [Animation<bool>; 3],
@@ -182,6 +186,7 @@ impl App {
             prism,
             search: String::new(),
             filter: Filter::All,
+            page_open: false,
             dialog: None,
             switches: [false; 3].map(Animation::new),
             now: Instant::now(),
@@ -339,8 +344,10 @@ impl App {
 
     fn update(&mut self, message: Message) {
         match message {
+            Message::Back => self.page_open = false,
             Message::Select(folder) => {
                 self.selected = Some(folder);
+                self.page_open = true;
                 self.animate();
             }
             Message::Toggle(index) => {
@@ -411,8 +418,8 @@ fn main() -> iced::Result {
         .title("Prism Sandbox")
         .settings(settings())
         .window(window::Settings {
-            size: Size::new(1180.0, 800.0),
-            min_size: Some(Size::new(1060.0, 720.0)),
+            size: Size::new(1040.0, 720.0),
+            min_size: Some(Size::new(480.0, 480.0)),
             // Matches prism-sandbox.desktop, so the desktop shows its name and icon.
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "prism-sandbox".into(),
@@ -497,7 +504,9 @@ mod tests {
         assert!(!try_click(&mut app, "Multiplayer"));
         assert!(!try_click(&mut app, "Sealed"));
         assert!(!try_click(&mut app, "Saved as you go. Changes apply the next time an instance launches."));
-        click(&mut app, "Apply to Prism");
+        // The broken file's banner replaces the one that offers changes to Prism.
+        assert!(!try_click(&mut app, "Apply to Prism"));
+        app.update(Message::Apply);
         assert_eq!(fs::read_to_string(&app.config_path).unwrap(), raw);
         assert!(matches!(&app.dialog, Some(Err(refusal)) if refusal.title == "Fix the settings file first"));
 
@@ -505,6 +514,25 @@ mod tests {
         click(&mut app, "Move it aside");
         assert_eq!(fs::read_to_string(app.config_path.with_extension("json.broken")).unwrap(), raw);
         click(&mut app, "Network");
+        assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
+    }
+
+    #[test]
+    fn a_narrow_window_shows_the_list_then_one_page_with_back() {
+        let (_root, mut app) = setup(None);
+        let narrow = |app: &mut App, label: &str| {
+            let mut ui = iced_test::Simulator::with_size(settings(), (480.0, 1000.0), app.view());
+            let found = ui.click(label).is_ok();
+            for message in ui.into_messages() {
+                app.update(message);
+            }
+            found
+        };
+        assert!(!narrow(&mut app, "Network"));
+        assert!(narrow(&mut app, "All the Mods 10"));
+        assert!(narrow(&mut app, "Back"));
+        assert!(narrow(&mut app, "All the Mods 10"));
+        assert!(narrow(&mut app, "Network"));
         assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
     }
 
