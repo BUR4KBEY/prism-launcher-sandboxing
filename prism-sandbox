@@ -207,6 +207,24 @@ def base_sandbox():
     return cmd
 
 
+def display_geometry():
+    # Without -geometry a rootful Xwayland has a 640x480 screen, and -fullscreen
+    # stretches it over the monitor. Match the monitor Hyprland will put the
+    # window on: the focused one. Other compositors keep Xwayland's default.
+    if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return []
+    try:
+        monitors = json.loads(subprocess.run(['/usr/bin/hyprctl', 'monitors', '-j'], capture_output=True,
+                                             check=True, timeout=5).stdout)
+        focused = next(monitor for monitor in monitors if monitor['focused'])
+        width, height = int(focused['width']), int(focused['height'])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration) as error:
+        raise SystemExit(f'Cannot read the focused monitor from hyprctl: {error!r}')
+    if focused.get('transform', 0) % 2:
+        width, height = height, width
+    return ['-geometry', f'{width}x{height}']
+
+
 def instance_options(name):
     # Written by prism-sandbox-gui. Outside the sandbox, but a typo must not
     # silently weaken or widen it, so anything unexpected stops the launch.
@@ -285,7 +303,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
         display = base + ['--ro-bind', str(wayland), '/run/game/wayland', '--setenv', 'WAYLAND_DISPLAY', 'wayland',
                           '--bind', sockets, '/tmp/.X11-unix', '--', '/usr/bin/Xwayland',
-                          '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-fullscreen']
+                          '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-fullscreen', *display_geometry()]
         with subprocess.Popen(display, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, cwd='/') as server:
             try:
                 if not select.select([server.stdout], [], [], 10)[0]:
