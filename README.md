@@ -85,7 +85,8 @@ On another distribution, install [Rust](https://rustup.rs/) and run
 ### With the settings app
 
 Close Prism Launcher, open the app and press **Review 2 changes…** in the
-banner at the top. The first time, the review ticks two changes: install the
+instance list or on the empty setup screen. In a narrow window, press
+**Back** to return to the list. The first review ticks two changes: install the
 sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's default
 command. Nothing is written until you press **Make 2 changes**. That is the
 whole setup.
@@ -105,7 +106,7 @@ instance that doesn't shows no switches, only what that means and **Sandbox
 this instance…**. To turn it off for just one instance, choose **Disable
 sandboxing…** on its page and confirm. Mods in that instance will have your
 full access at the next launch. The app keeps its permissions for when you
-turn sandboxing back on. The banner still counts it as not sandboxed.
+turn sandboxing back on. The list still counts it as not sandboxed.
 
 If the app can't read an instance's settings, it shows which file to check
 instead of offering an empty review. For changes it can make, the review
@@ -113,7 +114,7 @@ shows the file, the old and new value and what stops running:
 
 ![The review: one change ticked for this instance, another left for later](docs/settings-app-review.png)
 
-- The banner ticks every pending change; an instance's page ticks only its
+- Review from the list ticks every pending change; an instance's page ticks only its
   own. Unticked changes stay in the list of things to fix.
 - An instance on Prism's default command can be sandboxed alone: the app turns
   "override commands" on for it and copies Prism's global pre-launch and
@@ -136,7 +137,7 @@ the app quits:
 
 ![The result of the change, with Undo](docs/settings-app-result.png)
 
-After an app update the banner offers **Update the sandbox…**, which replaces
+After an app update the list offers **Update the sandbox…**, which replaces
 only the installed script.
 
 Every action works from the keyboard: Tab and Shift+Tab move, Enter and Space
