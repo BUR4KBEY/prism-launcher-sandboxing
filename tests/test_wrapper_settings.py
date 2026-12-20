@@ -43,5 +43,36 @@ class InstanceOptionsTest(unittest.TestCase):
                     wrapper.instance_options('ATM10')
 
 
+class SettingsFileTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.options = self.folder / 'options.txt'
+
+    def test_creates_a_missing_file_and_keeps_an_existing_one(self):
+        self.assertEqual(wrapper.settings_file(self.options), str(self.options))
+        self.assertEqual(self.options.read_bytes(), b'')
+        self.options.write_text('fullscreen:true\n')
+        wrapper.settings_file(self.options)
+        self.assertEqual(self.options.read_text(), 'fullscreen:true\n')
+
+    def test_refuses_links_that_would_bind_another_file(self):
+        target = self.folder / 'bashrc'
+        target.write_text('host')
+        for name, make in (('symlink', lambda path: path.symlink_to(target)),
+                           ('dangling symlink', lambda path: path.symlink_to(self.folder / 'gone')),
+                           ('hard link', lambda path: path.hardlink_to(target)),
+                           ('directory', Path.mkdir)):
+            with self.subTest(name):
+                options = self.folder / name / 'options.txt'
+                options.parent.mkdir()
+                make(options)
+                with self.assertRaises(SystemExit):
+                    wrapper.settings_file(options)
+        self.assertEqual(target.read_text(), 'host')
+        self.assertFalse((self.folder / 'gone').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

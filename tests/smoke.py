@@ -59,6 +59,7 @@ assert (game / 'saves/old').exists() == bool(int(keep))
 (game / 'docs/input').write_bytes(b'')
 assert not (game / 'docs/input').stat().st_size
 (game / 'config/new').touch()
+(game / 'options.txt').write_text('fullscreen:true\\n')
 assert Path('/run/game/pulse/native').is_socket() == bool(int(audio))
 if int(audio):
     subprocess.run(['/usr/bin/pactl', 'info'], stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -133,6 +134,8 @@ def run(keep, online, audio, tcp_port, abstract):
             return files
 
         expected = snapshot()
+        # The wrapper creates options.txt and the game's settings persist in every mode.
+        expected[(game / 'options.txt').relative_to(home)] = b'fullscreen:true\n'
         if keep:
             expected[(game / 'saves/new').relative_to(home)] = b'saved'
         env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(game), SECRET_PROBE='marker')
@@ -147,7 +150,7 @@ def run(keep, online, audio, tcp_port, abstract):
             print(result.stderr, file=sys.stderr)
             raise SystemExit(1)
         assert snapshot() == expected, 'unexpected host file creation, deletion or modification'
-        print('    host files unchanged except explicitly retained saves')
+        print('    host files unchanged except game settings and explicitly retained saves')
 
 
 def main():
