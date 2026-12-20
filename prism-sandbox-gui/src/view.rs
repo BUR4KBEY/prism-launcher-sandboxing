@@ -122,6 +122,7 @@ fn notice<'a>(color: Color, symbol: char, content: String) -> Element<'a, Messag
 
 /// What the one banner says, by the priority in SPEC.md §6.
 struct Banner {
+    in_list: bool,
     color: Color,
     symbol: char,
     title: String,
@@ -231,15 +232,21 @@ impl App {
             width if width >= theme::MEDIUM => Mode::Medium,
             _ => Mode::Narrow,
         };
+        let banner = self.banner();
+        let fine = banner.is_none();
+        let (status, error) = match banner {
+            Some(banner) if banner.in_list && !self.prism.instances.is_empty() => (Some(banner), None),
+            other => (None, other),
+        };
         let base: Element<'_, Message> = match mode {
-            Mode::Narrow if self.page_open || self.prism.instances.is_empty() => self.content(size.width, mode),
-            Mode::Narrow => self.list(size.width, mode),
+            Mode::Narrow if self.page_open || self.prism.instances.is_empty() => self.content(size.width, mode, error),
+            Mode::Narrow => self.list(size.width, mode, status.or(error), fine),
             Mode::Wide | Mode::Medium => {
                 let list = if mode == Mode::Wide { theme::LIST_WIDE } else { theme::LIST_MEDIUM };
                 row![
-                    self.list(list, mode),
+                    self.list(list, mode, status, fine),
                     container(space()).width(1).height(Fill).style(theme::rule),
-                    self.content(size.width - list - 1.0, mode)
+                    self.content(size.width - list - 1.0, mode, error)
                 ]
                 .into()
             }
@@ -278,11 +285,16 @@ impl App {
     }
 
     /// The instance list pane, `width` wide.
-    fn list(&self, width: f32, mode: Mode) -> Element<'_, Message> {
+    fn list(&self, width: f32, mode: Mode, status: Option<Banner>, fine: bool) -> Element<'_, Message> {
         let inner = width - 2.0 * S16;
         let instances = &self.prism.instances;
-        let fine = self.banner().is_none();
-        let tagline: Element<'_, Message> = if fine && !instances.is_empty() {
+        let (summary, banner) = if mode == Mode::Narrow { (None, status) } else { (status, None) };
+        let mut actions = Vec::new();
+        let tagline: Element<'_, Message> = if let Some(summary) = summary {
+            actions = summary.buttons;
+            let line = row![icon(summary.symbol, ICON_SMALL, summary.color), small(summary.title).color(summary.color)];
+            tip(line.spacing(S8), summary.detail)
+        } else if fine && !instances.is_empty() {
             let line = match instances.len() {
                 1 => "Sandboxed".to_owned(),
                 total => format!("All {total} sandboxed"),
@@ -295,9 +307,7 @@ impl App {
             .spacing(S12)
             .align_y(Center);
         let mut pane = column![brand].spacing(S16);
-        if mode == Mode::Narrow
-            && let Some(banner) = self.banner()
-        {
+        if let Some(banner) = banner {
             pane = pane.push(self.banner_view(banner, inner));
         }
         if instances.is_empty() {
@@ -402,18 +412,21 @@ impl App {
 
         let pane = pane.push(search).push(filters);
         let scroll = |items| scrollable(items).direction(theme::scrollbar()).style(theme::scroll).height(Fill);
-        let pane = if mode == Mode::Narrow {
+        let mut pane = if mode == Mode::Narrow {
             // A stacked banner and filters can otherwise crowd every instance off screen.
             column![scroll(pane.push(list))]
         } else {
             pane.push(scroll(list))
         };
+        for action in actions {
+            pane = pane.push(self.place(Act { style: theme::secondary, ..action }, true));
+        }
         let pane = pane.push(self.zoom_controls()).spacing(S16);
         container(pane).width(width).height(Fill).padding(S16).style(theme::list_pane).into()
     }
 
-    /// The content pane: one pinned banner, then the page in one scroll region.
-    fn content(&self, width: f32, mode: Mode) -> Element<'_, Message> {
+    /// Only blocking errors belong above the selected instance.
+    fn content(&self, width: f32, mode: Mode, banner: Option<Banner>) -> Element<'_, Message> {
         let pad = Self::pad(mode);
         let inner = (width - 2.0 * pad).min(theme::CONTENT_MAX);
         let mut pinned = column![].spacing(S16).max_width(theme::CONTENT_MAX);
@@ -422,13 +435,15 @@ impl App {
             pinned =
                 pinned.push(self.place(small_act(Some(theme::BACK), "Back", theme::quiet, Some(Message::Back)), false));
         }
-        let banner = self.banner();
         let has_pinned = back || banner.is_some();
         if let Some(banner) = banner {
             pinned = pinned.push(self.banner_view(banner, inner));
         }
-        let pinned =
-            container(pinned).padding(Padding { bottom: if has_pinned { S16 } else { 0.0 }, ..Padding::new(pad) });
+        let pinned = container(pinned).padding(if has_pinned {
+            Padding { bottom: S16, ..Padding::new(pad) }
+        } else {
+            Padding::ZERO
+        });
         let page = match self.selected() {
             Some(instance) => self.page(instance, inner),
             None => return column![pinned, self.empty()].into(),
@@ -486,7 +501,10 @@ impl App {
             None => detail.to_owned(),
         };
         let banner = |color, symbol, title: String, detail: String, buttons| {
-            Some(Banner { color, symbol, title, detail, buttons })
+            Some(Banner { in_list: false, color, symbol, title, detail, buttons })
+        };
+        let status = |color, symbol, title: String, detail: String, buttons| {
+            Some(Banner { in_list: true, color, symbol, title, detail, buttons })
         };
         let default_pending = self.plan.get(&ChangeId::Default).is_some() && !matches!(prism.global, Wrap::Sandbox(_));
         if let Some(error) = &prism.error {
@@ -538,36 +556,35 @@ impl App {
                     &self.home.join(".local/share/PrismLauncher/instances").join(&instance.folder).join("instance.cfg")
                 )
             );
-            banner(RED, CAUTION, title, detail, review())
-        } else if exposed > 0 && exposed == total || total == 0 && default_pending {
+            status(RED, CAUTION, title, detail, review())
+        } else if total == 0 && default_pending {
             let detail = then("Mods in its instances can reach everything you can. Review the changes that fix it.");
             banner(RED, theme::SHIELD_OFF, "Prism isn't using the sandbox yet".to_owned(), detail, review())
         } else if exposed > 0 {
-            let verb = if exposed == 1 { "launches" } else { "launch" };
-            let title = format!("{exposed} of {total} instances {verb} without the sandbox");
-            let detail = then("Mods in them can reach everything you can. Review the changes that fix it.");
-            banner(RED, theme::SHIELD_OFF, title, detail, review())
+            let title = format!("{exposed} of {total} not sandboxed");
+            let detail = then("Mods in these instances can reach everything you can.");
+            status(RED, theme::SHIELD_OFF, title, detail, review())
         } else if prism.installed != Installed::Current {
             let (title, detail, label) = if prism.installed == Installed::Missing {
                 (
-                    "The sandbox script is missing",
+                    "Sandbox script missing",
                     format!("No instance will start until it is installed at {wrapper}."),
                     "Install the sandbox…",
                 )
             } else {
                 (
-                    "The sandbox script is out of date",
+                    "Sandbox out of date",
                     format!("{wrapper} differs from this app's version. Updating it changes no setting."),
                     "Update the sandbox…",
                 )
             };
             let buttons = vec![self.review_button(label.to_owned(), Origin::Script, theme::primary)];
-            banner(AMBER, CAUTION, title.to_owned(), then(&detail), buttons)
+            status(AMBER, CAUTION, title.to_owned(), then(&detail), buttons)
         } else if count > 0 {
             let detail = then(
                 "Move them into the app, so the switches show everything that is open and you can change it here.",
             );
-            banner(AMBER, CAUTION, "Some instances keep things open in their command".to_owned(), detail, review())
+            status(AMBER, CAUTION, "Command flags active".to_owned(), detail, review())
         } else {
             None
         }

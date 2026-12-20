@@ -96,7 +96,7 @@ Nothing is written before step 3.
    plain words ("mangohud will no longer run for this instance").
 
 2. **Review.** A dialog lists the changes, each with a checkbox.
-   - From the banner ("Review N changes…"): all ticked.
+   - From the instance list or empty state ("Review N changes…"): all ticked.
    - From an instance's page ("Sandbox this instance…", "Move into the
      app…"): only that instance's changes ticked.
    - From the script notice ("Update the sandbox…"): only the script ticked.
@@ -105,7 +105,7 @@ Nothing is written before step 3.
    - The default-command change lists the instances it affects by name.
    - "Give this instance its own command" and the default-command change are
      alternatives for the same instance; ticking one unticks the other for
-     it. From the banner the default-command change is ticked. From an
+     it. From the list the default-command change is ticked. From an
      instance's page its own command is ticked.
    - Unticked changes stay pending. They are not remembered as "ignored".
 
@@ -157,7 +157,7 @@ sandboxed and offers **Sandbox this instance…**.
 
 - List row: a small caution or danger badge when that instance has a pending
   change, plus its status text.
-- Banner: the count and the highest severity.
+- List header: global status. The review action gives the pending count.
 - Instance page: a notice with the button for that instance's change.
 - Nothing is called pending for permissions: they are already saved.
 
@@ -191,10 +191,10 @@ sandboxed and offers **Sandbox this instance…**.
 - **Selection**: starts on the first instance. [Current] Starts on the first
   instance with something to fix, else the first. If a search or filter hides
   the selected instance, the first visible one is selected. [Target]
-- **Banner**: one, by priority: Prism's files unreadable → settings file
-  invalid → save failed → instances not sandboxed → script missing or out of
-  date → flags in commands. None when all is fine. [Target] [Current: up to
-  two banners plus a footer; an "Apply to Prism" button is always shown.]
+- **Global status**: keep counts, script updates and global review in the
+  instance list, never above a selected instance. In a narrow window, use
+  Back to reach them. Only blocking errors and setup with no instances use
+  a banner in the content pane. [Target]
 - **Instance page**, top to bottom: name and version, status pill, one
   sentence on what mods can and can't do, notices, presets, three permission
   rows, "Always sealed" list, Details (settings file path, script path, this
@@ -218,13 +218,13 @@ sandboxed and offers **Sandbox this instance…**.
 
 ## 7. Flows
 
-1. **First run.** Banner: "Prism isn't using the sandbox yet" → "Review 2
+1. **First run.** Instance list or empty state → "Review 2
    changes…" → script + default command listed → "Make 2 changes" → result.
 2. **Open one permission.** Select the instance → flip Network → change bar:
    "Network opened for X. Takes effect at the next launch. Undo".
 3. **Sandbox one instance.** Select it → "Sandbox this instance…" → review
    shows its one change and what stops running → confirm → result with Undo.
-4. **After an app update.** Banner: "The sandbox script is out of date" →
+4. **After an app update.** "Sandbox out of date" →
    "Update the sandbox…" → one change → confirm.
 5. **Broken settings file.** Banner explains that no instance will start →
    fix by hand (the app reloads on focus) or "Reset settings file…" → confirm.
@@ -239,7 +239,7 @@ conservative option. Change any of them only with the owner's say.
 1. Permissions keep saving at once, with Undo. Not staged behind a per-instance
    Save button.
 2. Unticked changes are not remembered. An instance left unsandboxed on
-   purpose stays flagged red and counts in the banner. No "leave unsandboxed"
+   purpose stays flagged red and counts in the list. No "leave unsandboxed"
    mark.
 3. An instance on Prism's default command can be sandboxed alone: the app
    turns "override commands" on for it and copies Prism's global pre-launch
