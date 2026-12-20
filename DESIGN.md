@@ -1,27 +1,19 @@
 # Prism Sandbox desktop design
 
-The library answers “Which pack needs attention?” The editor answers “What can its mods do next time?” Keep setup, everyday permissions and technical details separate.
+The main window is an access board. A player should be able to compare packs, turn off microphone access across a library, and check the exact impact without opening a single pack.
 
-## Library
+## Reading the board
 
-- Use the darkest surface for navigation. Lead with search and All / Online / No sandbox. Counts describe the library; search narrows the rows. No matches means no editable pack.
-- Give each folder a stable pixel landscape. Repeat its colours in the editor so a pack remains recognizable after sorting or searching. Landscapes are decorative, not a security indicator. Keep names and statuses as text, with full names and folder identifiers in tooltips.
-- Below each name, list actual grants, or the reason they cannot be shown. Keep protection or caution icons aligned at the right. The violet selection background and white keyboard outline are independent of status.
-- Keep setup, review, the previous Prism result and zoom in the library, not in every pack’s settings. When space is short, let these scroll with the list.
+- Give each pack a row and each capability a fixed column. Keep control positions stable across rows. Use a small pixel island keyed by folder as a landmark, never a security indicator. Show the name, version or folder and disclose the full identity on hover.
+- Put setup and problems ahead of filters. A pack outside the sandbox has no meaningful permission cells: show full access and a local repair instead. Distinguish unreadable files from missing protection. Mark command-enforced grants with locks.
+- Use graphite surfaces, lime for actions and drafts, mint for protection, red for exposure and errors. Colour open capabilities consistently: amber for worlds, blue for network, lilac for sound and microphone. Always name the state in words. Keep Bricolage Grotesque for controls, JetBrains Mono for paths and counts, Lucide for icons.
+- Start at 1120 × 820. Below 720 logical pixels of content, put controls under names, not behind a second navigation step. Scroll the header along with rows on short or narrow windows. Keep review and save status in reach at the bottom.
 
-## Editor
+## Editing
 
-- A panoramic header identifies the instance, its sandbox status, Minecraft version and loader when known. Keep text over the dark end of the scene. Give long names two lines and a tooltip.
-- Profiles are shortcuts with a description, not tabs. Check the exact match or say Custom. A locked profile would contradict a launch flag.
-- Keep permissions in one group. Each row names the capability, explains its consequences, and has one switch. Clicking anywhere in the row changes that permission. Make saved changes reversible without scrolling.
-- Put permanent restrictions and the settings-persistence exception below the switches. Keep disabling protection away from the main controls. Paths, command source, and cleanup live in Details.
-- Without a sandbox, replace the editor with a reason, a local repair action and a read-only preview of saved access. Never show a working-looking switch where it has no effect.
-
-## Visual language
-
-Deep indigo surfaces, violet selection and actions, mint protection, amber cautions, red failures. Use words and shapes with colour. Bricolage Grotesque for UI, JetBrains Mono for paths and commands, Lucide for icons. State changes never depend on motion. Use quiet dividers inside related controls rather than boxing every item.
-
-Start at 1120 × 760. Below 960 logical pixels, reduce margins and sidebar width. Below 720, show one pane with Back. Stack profiles when the editor has less than 504 pixels. Keep the scrollable editor centered on large screens. Test narrow, wide, long-name, error, empty, and many-instance layouts at desktop zoom levels.
+- Clicking a state proposes its opposite. Show a check and outline on pending cells. Clicking a name opens details, including profile shortcuts, risk explanations, launch command, paths and uncommon actions.
+- Checkboxes select packs, never permissions. Allow setting one capability independently of the others across the selection. Never turn a mixed selection into its opposite by toggling every row.
+- Review is a list of differences, not a second copy of the board. Include names and folder identifiers, old and new values, and the consequences. Group repeated warnings once. Keep access saves separate from Prism repairs and command history.
 
 ## Dialogs and input
 

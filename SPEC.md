@@ -4,15 +4,16 @@ The app controls the next game launch. It does not run a pack, inspect mods, or 
 
 ## Find a pack
 
-Read Prism’s `instances` directory and `prismlauncher.cfg` on startup and focus. Sort names naturally and initially select the first pack needing attention, otherwise the first pack. Search names and folders, ignoring case. Ctrl+F opens search, Enter opens the selected result, Esc clears the query. An empty result must never leave an unrelated editor active.
+Read Prism’s `instances` directory and `prismlauncher.cfg` on startup and focus. Sort names naturally. Search names, folders, Minecraft versions and loaders without case sensitivity. Ctrl+F focuses search, Enter inspects the first match, Esc clears the query and selection.
 
-- **All** includes unreadable instances. Show which file to check, not a repair that cannot work.
-- **Online** finds instances configured for the sandbox with network access through settings or command flags. An unused stored permission does not qualify a pack running outside the sandbox. When turning Network off here, return to All and stay on the edited pack.
+- **All packs** includes unreadable instances. Show which file to check, not a repair that cannot work.
+- **Online**, **Mic access** and **Temporary** filter on saved sandbox access including launch flags, not proposed changes. Counts describe the entire library. An unused permission for a pack outside the sandbox does not qualify it.
 - **No sandbox** shows instances whose effective command is empty or runs something else. Keep them visible even when the user deliberately disabled sandboxing.
+- **Show edits** clears search and restricts the board to pending changes. Return to All packs when none remain.
 
 No instances: explain where Prism stores packs and how to create one. If Prism has never saved its settings, ask the user to start and close it first. If configured, offer to set up the sandbox even before creating a pack.
 
-The library offers session zoom from 70% to 150% in 10% steps (Ctrl++ / Ctrl+- / Ctrl+0). Narrow windows alternate between library and editor.
+The board offers session zoom from 70% to 150% in 10% steps (Ctrl++ / Ctrl+- / Ctrl+0).
 
 ## Choose access
 
@@ -21,9 +22,13 @@ Read `instances.json` under `$XDG_CONFIG_HOME/prism-sandbox` or `~/.config/prism
 - Locked down grants none. Game and mod settings still persist after normal exit.
 - Singleplayer keeps worlds and enables audio, including microphone access.
 - Multiplayer also shares the network, including local services. A mod can send out the session token.
-- Individual changes can produce a Custom profile. Disabling saves hides existing worlds on the next launch; it does not delete them. New disposable worlds disappear on exit.
+- Disabling saves hides existing worlds on the next launch; it does not delete them. New disposable worlds disappear on exit.
 
-Write permissions immediately and atomically, removing all-false entries. Update the display only after success. Show the change, next-launch timing and one level of Undo (also Ctrl+Z outside search), until the next edit or selection. Don’t overwrite external changes: compare before writing and reload instead. Offer retry on a failed save. Preserve settings for removed folders unless the user confirms cleanup in Details.
+Select only editable packs in view. Changing the search or filter clears selection but preserves drafts. Batch actions set one permission or apply a profile to all selected packs. Disable options that would revoke any forced grant; never copy a command-only grant into settings as a side effect of a profile.
+
+Stage edits by folder, dropping unchanged proposals. Review access (Ctrl+S) includes hidden edits too. Save changes writes one atomic update, removing all-false entries for edited folders. Offer retry on failure. Discard abandons the draft. Ask before quitting with unsaved edits. While editing, defer Prism changes and cleanup until save or discard.
+
+Undo (Ctrl+Z outside search with no draft) restores the last saved batch together. Refresh before saving or undoing. If settings or the pack list and its access details changed externally, invalidate stale proposals, selection and Undo, and notify the user. Preserve removed folders’ settings unless cleanup is confirmed in Details.
 
 Invalid settings block permission and Prism changes. Show the error and offer to copy the path or reset with confirmation. Reset moves the original to a unique timestamped backup. Commands outside the sandbox still run outside it. Unreadable Prism files and unsupported home paths get actionable errors.
 

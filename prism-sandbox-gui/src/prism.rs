@@ -42,7 +42,7 @@ pub enum Guard {
     Unreadable(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     pub folder: String,
     pub name: String,
