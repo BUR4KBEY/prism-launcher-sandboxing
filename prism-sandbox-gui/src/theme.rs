@@ -6,7 +6,7 @@
 
 use iced::font::{Family, Weight};
 use iced::widget::{button, checkbox, container, scrollable, text, text_input};
-use iced::{Border, Color, Font, Shadow, Theme, Vector, color, theme};
+use iced::{Border, Color, Font, Theme, color, theme};
 
 pub const FONTS: [&[u8]; 5] = [
     include_bytes!("../fonts/BricolageGrotesque-Regular.ttf"),
@@ -70,8 +70,6 @@ pub const KNOB: f32 = 18.0;
 pub const PILL: f32 = 24.0;
 pub const BADGE: f32 = 36.0;
 pub const SMALL_BADGE: f32 = 24.0;
-/// Space the focus ring takes around a control: 2 gap, 2 ring.
-pub const RING: f32 = 4.0;
 
 // §6 Layout. Breakpoints on the window width, then on the content width.
 pub const WIDE: f32 = 960.0;
@@ -254,12 +252,12 @@ pub fn scrim(_: &Theme) -> container::Style {
     container::Style { background: Some(INK.scale_alpha(0.72).into()), ..Default::default() }
 }
 
-/// The only surface with a shadow. The border carries the outcome's state colour.
+/// The border carries the outcome's state colour. No shadow: under the software
+/// renderer a shadow left stale dark patches when the dialog redrew.
 pub fn dialog(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(CARD.into()),
         border: outline(color.scale_alpha(TINT_EDGE), R_DIALOG),
-        shadow: Shadow { color: Color::BLACK.scale_alpha(0.6), offset: Vector::new(0.0, S24), blur_radius: 64.0 },
         text_color: Some(TEXT),
         ..Default::default()
     }
@@ -288,16 +286,19 @@ pub fn tooltip(_: &Theme) -> container::Style {
     }
 }
 
-/// The keyboard focus ring: 2px mint, 2px outside the control. Wraps a
-/// control with `RING` padding, so focus never moves the layout.
-pub fn ring(focused: bool, radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        border: Border {
-            color: if focused { MINT } else { Color::TRANSPARENT },
-            width: 2.0,
-            radius: (radius + RING).into(),
-        },
-        ..Default::default()
+/// Adds the keyboard focus ring to a button style: a 2px mint border on the
+/// control's own edge, so focus never moves the layout.
+pub fn ring<'a>(
+    style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
+    focused: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + 'a {
+    move |theme, status| {
+        let mut style = style(theme, status);
+        if focused {
+            style.border.color = MINT;
+            style.border.width = 2.0;
+        }
+        style
     }
 }
 
@@ -448,7 +449,19 @@ pub fn knob(amount: f32, enabled: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn tick(_: &Theme, status: checkbox::Status) -> checkbox::Style {
+/// A checkbox. With keyboard focus its box gets the mint ring.
+pub fn tick(focused: bool) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
+    move |theme, status| {
+        let mut style = tick_style(theme, status);
+        if focused {
+            style.border.color = MINT;
+            style.border.width = 2.0;
+        }
+        style
+    }
+}
+
+fn tick_style(_: &Theme, status: checkbox::Status) -> checkbox::Style {
     let (checked, hovered, disabled) = match status {
         checkbox::Status::Active { is_checked } => (is_checked, false, false),
         checkbox::Status::Hovered { is_checked } => (is_checked, true, false),
