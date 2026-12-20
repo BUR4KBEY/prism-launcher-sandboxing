@@ -156,9 +156,14 @@ sealed: Home folder · SSH keys · …") are plain Small text, not pills.
 
 ### Banner
 
-At most one, pinned at the top of the content pane. Priority: error, then
-danger, then caution. When everything is fine there is no banner; a one-line
-mint status sits under the app name instead. Anatomy: badge, title (Heading),
+Keep the instance page about that instance. In Wide and Medium, show global
+status under the app name (14 icon and Small text, detail in a tooltip).
+Put its secondary review or script action above Zoom. In Narrow, show the
+full status on the list only; Back returns to it. When all is fine, use the
+one-line mint status under the app name.
+
+Only blocking errors and empty-state setup get a banner in the content pane.
+Priority: error, then danger, then caution. Anatomy: badge, title (Heading),
 one sentence (Small, `SOFT`), at most one primary and one quiet button.
 
 Notices inside the page are one line: 14 state icon + Small `SOFT` text +

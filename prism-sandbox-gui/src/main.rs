@@ -1210,6 +1210,25 @@ mod tests {
     }
 
     #[test]
+    fn global_review_stays_on_the_list_when_viewing_one_instance() {
+        let (root, mut app) = setup(None);
+        fs::create_dir(prism_file(&root, "instances/other")).unwrap();
+        fs::write(prism_file(&root, "instances/other/instance.cfg"), "OverrideCommands=true\n").unwrap();
+        app.update(Message::Refresh);
+        app.update(Message::Select("ATM10".into()));
+
+        let mut page = iced_test::Simulator::with_size(settings(), (480.0, 720.0), app.view());
+        assert!(page.click("Disable sandboxing…").is_ok());
+        assert!(page.click("1 of 2 not sandboxed").is_err());
+        assert!(page.click("Review 2 changes…").is_err());
+        drop(page);
+
+        app.update(Message::Back);
+        let mut list = iced_test::Simulator::with_size(settings(), (480.0, 720.0), app.view());
+        assert!(list.click("Review 2 changes…").is_ok());
+    }
+
+    #[test]
     fn unreadable_is_not_an_exposure_or_an_empty_review() {
         let (root, mut app) = setup(None);
         let launcher = prism_file(&root, "instances");
