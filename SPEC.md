@@ -18,11 +18,14 @@ Three things, nothing else:
 2. **The sandbox script**, `~/.local/bin/prism-sandbox`. The app carries its
    own copy and installs exactly that one. [Keep]
 3. **One line in Prism's files**: `WrapperCommand` in `prismlauncher.cfg` and
-   in the `instance.cfg` of instances that have "override commands" on. No
-   other line or file of Prism is touched. [Keep]
+   in the `instance.cfg` of instances that have "override commands" on. The
+   one exception is "Give this instance its own command" (§4.2), which also
+   sets `OverrideCommands`, `PreLaunchCommand` and `PostExitCommand` in that
+   one `instance.cfg`. No other line or file of Prism is touched. [Keep]
 
 Not managed: Prism accounts, Java, pre-launch and post-exit commands, the
-"override commands" switch, resource limits, removing the sandbox.
+"override commands" switch (except as above), resource limits, removing the
+sandbox.
 
 ## 2. Words
 
@@ -115,6 +118,9 @@ Nothing is written before step 3.
    previous `WrapperCommand` line in every file this run changed. Undo needs
    Prism closed, and is available until the next confirmed change or until
    the app quits. The last result stays reachable from a "Last change" line.
+   Undo leaves the installed script and flags moved into the settings file
+   as they are: neither closes anything, and the flags still open the same
+   permissions. A file edited since the run is left alone and reported.
 
 Kept from today: the one-time `.prism-sandbox.bak` copy beside each changed
 Prism file; refusing while Prism runs; refusing a home path that would need

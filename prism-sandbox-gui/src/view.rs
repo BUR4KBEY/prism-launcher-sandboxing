@@ -2,19 +2,19 @@
 //! Breakpoints follow DESIGN.md §6 and are decided here, from the window size.
 
 use iced::widget::{
-    Button, button, canvas, center, column, container, mouse_area, opaque, responsive, row, scrollable, space, stack,
-    text, text_input, tooltip,
+    Button, button, canvas, center, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable,
+    space, stack, text, text_input, tooltip,
 };
 use iced::{Center, Color, Element, Fill, Padding, Shrink, Size, Theme};
 
-use crate::prism::{Guard, Installed, Instance, Outcome, Refusal, Step, Wrap};
+use crate::prism::{Blocked, ChangeId, Guard, Installed, Instance, Outcome, Wrap};
 use crate::seal::{Logo, Seal};
 use crate::theme::{
     self, AMBER, BADGE, CAUTION, ICON, ICON_BADGE, ICON_HEADER, ICON_SMALL, KNOB, LIST_ROW, MINT, MUTED, PILL, RED, S4,
-    S8, S12, S16, S24, SEAL, SEAL_SMALL, SMALL_BADGE, SOFT, SWITCH, body, caption, display, heading, icon, mono, small,
-    strong, title,
+    S8, S12, S16, S24, S32, SEAL, SEAL_SMALL, SMALL_BADGE, SOFT, SWITCH, body, caption, display, heading, icon, mono,
+    small, strong, title,
 };
-use crate::{ALWAYS_SEALED, App, Filter, Message, Options, PERMISSIONS, PRESETS};
+use crate::{ALWAYS_SEALED, App, Dialog, Filter, Message, Options, Origin, PERMISSIONS, PRESETS, blocked_text};
 
 type Style = fn(&Theme, button::Status) -> button::Style;
 
@@ -93,7 +93,7 @@ fn segmented<'a>(items: Vec<(&'a str, Option<usize>, bool, Option<Message>)>, st
         button(container(content).center_x(Fill))
             .on_press_maybe(message)
             .width(width)
-            .padding([S4, S8])
+            .padding([S4, S4])
             .style(theme::segment(selected))
             .into()
     });
@@ -216,8 +216,8 @@ impl App {
         let fine = self.banner().is_none();
         let tagline: Element<'_, Message> = if fine && !instances.is_empty() {
             let line = match instances.len() {
-                1 => "Launches through the sandbox".to_owned(),
-                total => format!("All {total} launch through the sandbox"),
+                1 => "Sandboxed".to_owned(),
+                total => format!("All {total} sandboxed"),
             };
             row![icon(theme::SHIELD_CHECK, ICON_SMALL, MINT), small(line).color(MINT)].spacing(S8).into()
         } else {
@@ -249,7 +249,7 @@ impl App {
             [
                 (Filter::All, "All", instances.len()),
                 (Filter::Open, "Open", instances.iter().filter(is_open).count()),
-                (Filter::Exposed, "No sandbox", instances.iter().filter(is_exposed).count()),
+                (Filter::Exposed, "Not sandboxed", instances.iter().filter(is_exposed).count()),
             ]
             .into_iter()
             .map(|(filter, label, count)| (label, Some(count), self.filter == filter, Some(Message::Filter(filter))))
@@ -283,8 +283,15 @@ impl App {
                 (true, false) => (format!("{} open", open.join(" + ")), AMBER),
             };
             let selected = mode != Mode::Narrow && self.selected.as_ref() == Some(&instance.folder);
-            let marker = if sandboxed { 0.0 } else { SMALL_BADGE + S12 };
-            let text_width = inner - 2.0 * S12 - SEAL_SMALL - S12 - marker;
+            // Something to fix: not sandboxed, or a change to Prism waits for it.
+            let pending = self.plan.changes.iter().any(|change| change.id.folder() == Some(&instance.folder));
+            let marker = match (sandboxed, pending) {
+                (false, _) => Some((RED, theme::SHIELD_OFF)),
+                (true, true) => Some((AMBER, CAUTION)),
+                (true, false) => None,
+            };
+            let marker_width = if marker.is_some() { SMALL_BADGE + S12 } else { 0.0 };
+            let text_width = inner - 2.0 * S12 - SEAL_SMALL - S12 - marker_width;
             let mut content = row![
                 canvas(Seal::small(granted.flags().map(f32::from), sandboxed)).width(SEAL_SMALL).height(SEAL_SMALL),
                 column![
@@ -298,8 +305,8 @@ impl App {
             ]
             .spacing(S12)
             .align_y(Center);
-            if !sandboxed {
-                content = content.push(small_badge(RED, theme::SHIELD_OFF));
+            if let Some((color, symbol)) = marker {
+                content = content.push(small_badge(color, symbol));
             }
             let row = button(container(content).height(Fill).align_y(Center))
                 .on_press(Message::Select(instance.folder.clone()))
@@ -342,8 +349,33 @@ impl App {
         };
         let page = container(container(page).max_width(theme::CONTENT_MAX))
             .padding(Padding { top: if has_pinned { 0.0 } else { pad }, ..Padding::new(pad) });
-        column![pinned.height(Shrink), scrollable(page).direction(theme::scrollbar()).style(theme::scroll).height(Fill)]
-            .into()
+        let mut pane = column![
+            pinned.height(Shrink),
+            scrollable(page).direction(theme::scrollbar()).style(theme::scroll).height(Fill)
+        ];
+        if let Some(bar) = &self.change_bar {
+            let mut line = row![icon(theme::CHECK, ICON_SMALL, MINT), small(&bar.text).color(SOFT).width(Fill)]
+                .spacing(S8)
+                .align_y(Center);
+            if bar.undo.is_some() {
+                line =
+                    line.push(small_action(Some(theme::UNDO), "Undo", theme::quiet).on_press(Message::UndoPermission));
+            }
+            pane = pane.push(
+                container(container(line).max_width(theme::CONTENT_MAX)).padding([S8, pad]).style(theme::change_bar),
+            );
+        }
+        pane.into()
+    }
+
+    /// "Review 3 changes…", or the reason it can't be pressed.
+    fn review_button(&self, label: String, origin: Origin, style: Style) -> Button<'_, Message> {
+        action(None, label, style).on_press_maybe(self.blocked.is_none().then_some(Message::Review(origin)))
+    }
+
+    /// The sentence under a disabled Prism button.
+    fn blocked_reason(&self) -> Option<String> {
+        self.blocked.as_ref().map(|blocked| self.short(&blocked_text(blocked)))
     }
 
     /// The one banner, by priority. None when everything is fine.
@@ -351,12 +383,20 @@ impl App {
         let prism = &self.prism;
         let (total, exposed) = (prism.instances.len(), prism.exposed());
         let wrapper = self.tilde(&prism.wrapper);
-        let how = "Apply installs the wrapper and sets it as the wrapper command in Prism. Close Prism first.";
-        let style: Style = if prism.needs_apply() { theme::primary } else { theme::secondary };
-        let apply = || vec![action(None, "Apply to Prism", style).on_press(Message::Apply)];
+        let count = self.plan.all().len();
+        let review = || {
+            let label = format!("Review {count} change{}…", if count == 1 { "" } else { "s" });
+            vec![self.review_button(label, Origin::All, theme::primary)]
+        };
+        // While Prism runs, the button stays but is disabled, and the banner says why.
+        let then = |detail: &str| match self.blocked_reason() {
+            Some(reason) => format!("{detail} {reason}"),
+            None => detail.to_owned(),
+        };
         let banner = |color, symbol, title: String, detail: String, buttons| {
             Some(Banner { color, symbol, title, detail, buttons })
         };
+        let default_pending = self.plan.get(&ChangeId::Default).is_some() && !matches!(prism.global, Wrap::Sandbox(_));
         if let Some(error) = &prism.error {
             banner(RED, CAUTION, "Prism's files can't be read".to_owned(), self.short(error), vec![])
         } else if let Some(problem) = &self.locked {
@@ -381,20 +421,46 @@ impl App {
                 ),
                 vec![action(None, "Try again", theme::secondary).on_press(Message::Retry)],
             )
-        } else if exposed > 0 && exposed == total || total == 0 && prism.global != Wrap::Sandbox(Options::default()) {
-            banner(RED, theme::SHIELD_OFF, "Prism isn't using the sandbox yet".to_owned(), how.to_owned(), apply())
+        } else if let Some(Blocked::Path(why)) = &self.blocked {
+            let title = "This home folder's path can't go into Prism's settings".to_owned();
+            banner(RED, CAUTION, title, self.short(why), vec![])
+        } else if !prism.configured && (exposed > 0 || total == 0) {
+            let detail = "Start Prism Launcher once and close it. This window checks again when you come back.";
+            banner(
+                RED,
+                theme::SHIELD_OFF,
+                "Prism Launcher hasn't saved its settings yet".to_owned(),
+                detail.to_owned(),
+                vec![],
+            )
+        } else if exposed > 0 && exposed == total || total == 0 && default_pending {
+            let detail = then("Mods in its instances can reach everything you can. Review the changes that fix it.");
+            banner(RED, theme::SHIELD_OFF, "Prism isn't using the sandbox yet".to_owned(), detail, review())
         } else if exposed > 0 {
             let title = format!("{exposed} of {total} instances launch without the sandbox");
-            banner(RED, theme::SHIELD_OFF, title, how.to_owned(), apply())
-        } else if prism.installed == Installed::Missing {
-            let detail = format!("Instances won't start until it is at {wrapper}. Apply installs it.");
-            banner(AMBER, CAUTION, "The wrapper isn't installed".to_owned(), detail, apply())
-        } else if prism.installed == Installed::Outdated {
-            let detail = format!("{wrapper} differs from this app's version. Apply replaces it.");
-            banner(AMBER, CAUTION, "The installed wrapper is out of date".to_owned(), detail, apply())
-        } else if prism.needs_apply() {
-            let detail = "Apply moves them into this app, so the switches below show everything that is open.";
-            banner(AMBER, CAUTION, "Some wrapper commands carry extra flags".to_owned(), detail.to_owned(), apply())
+            let detail = then("Mods in them can reach everything you can. Review the changes that fix it.");
+            banner(RED, theme::SHIELD_OFF, title, detail, review())
+        } else if prism.installed != Installed::Current {
+            let (title, detail, label) = if prism.installed == Installed::Missing {
+                (
+                    "The sandbox script is missing",
+                    format!("No instance will start until it is installed at {wrapper}."),
+                    "Install the sandbox…",
+                )
+            } else {
+                (
+                    "The sandbox script is out of date",
+                    format!("{wrapper} differs from this app's version. Updating it changes no setting."),
+                    "Update the sandbox…",
+                )
+            };
+            let buttons = vec![self.review_button(label.to_owned(), Origin::Script, theme::primary)];
+            banner(AMBER, CAUTION, title.to_owned(), then(&detail), buttons)
+        } else if count > 0 {
+            let detail = then(
+                "Move them into the app, so the switches show everything that is open and you can change it here.",
+            );
+            banner(AMBER, CAUTION, "Some instances keep things open in their command".to_owned(), detail, review())
         } else {
             None
         }
@@ -409,7 +475,7 @@ impl App {
             ),
             (None, Guard::Exposed(why)) => (
                 "Not sandboxed",
-                format!("{why} A mod in this instance can reach everything you can: your home folder, SSH keys and browser profiles. Apply to Prism fixes it."),
+                format!("{why} A mod in this instance can reach everything you can: your home folder, SSH keys and browser profiles."),
             ),
             (None, _) => unreachable!("only called for a locked file or an exposed instance"),
         };
@@ -426,6 +492,13 @@ impl App {
                 .map(|(p, on)| format!("{} {}", p.short, if on { "open" } else { "sealed" }))
                 .collect();
             card = card.push(small(format!("Once sandboxed: {}.", stored.join(", "))).color(SOFT));
+            if !self.plan.for_instance(&instance.folder).is_empty() && self.prism.configured {
+                let origin = Origin::Instance(instance.folder.clone());
+                card = card.push(self.review_button("Sandbox this instance…".to_owned(), origin, theme::secondary));
+                if let Some(reason) = self.blocked_reason() {
+                    card = card.push(notice(MUTED, theme::LOCK, reason));
+                }
+            }
         }
         container(card).padding(S16).width(Fill).style(theme::card).into()
     }
@@ -440,8 +513,7 @@ impl App {
 
         let (color, symbol, status) = match &instance.guard {
             _ if locked => (RED, theme::SHIELD_OFF, "Won't start"),
-            Guard::Global => (MINT, theme::SHIELD_CHECK, "Sandboxed by Prism's wrapper command"),
-            Guard::Own => (MINT, theme::SHIELD_CHECK, "Sandboxed by its own wrapper command"),
+            Guard::Global | Guard::Own => (MINT, theme::SHIELD_CHECK, "Sandboxed"),
             Guard::Exposed(_) => (RED, theme::SHIELD_OFF, "Not sandboxed"),
         };
         let meta =
@@ -480,17 +552,41 @@ impl App {
         if let Some(message) = &self.notice {
             notices.push(notice(AMBER, CAUTION, self.short(message)));
         }
+        if let Some(last) = &self.last {
+            let text = match (last.undone, last.changed()) {
+                (true, _) => "Last change to Prism: undone.".to_owned(),
+                (false, 1) => "Last change to Prism: 1 file changed.".to_owned(),
+                (false, files) => format!("Last change to Prism: {files} files changed."),
+            };
+            notices.push(
+                row![
+                    icon(theme::INFO, ICON_SMALL, MUTED),
+                    small(text).color(SOFT).width(Fill),
+                    small_action(None, "Show", theme::quiet).on_press(Message::ShowLast)
+                ]
+                .spacing(S8)
+                .align_y(Center)
+                .into(),
+            );
+        }
         if sandboxed && instance.flags != Options::default() {
-            let flags: Vec<_> =
-                PERMISSIONS.iter().zip(instance.flags.flags()).filter(|(_, on)| *on).map(|(p, _)| p.flag).collect();
-            notices.push(notice(
-                AMBER,
-                CAUTION,
-                format!(
-                    "Its wrapper command passes {}. That stays open whatever you choose here, until you apply to Prism.",
-                    flags.join(" ")
-                ),
-            ));
+            let open: Vec<_> =
+                PERMISSIONS.iter().zip(instance.flags.flags()).filter(|(_, on)| *on).map(|(p, _)| p.short).collect();
+            let text =
+                format!("{} keeps {} open, whatever you choose here.", Self::whose(instance), open.join(" and "));
+            let mut line =
+                row![icon(CAUTION, ICON_SMALL, AMBER), small(text).color(SOFT).width(Fill)].spacing(S8).align_y(Center);
+            if !self.plan.changes.is_empty() {
+                let origin = if instance.own { Origin::Instance(instance.folder.clone()) } else { Origin::All };
+                line = line.push(
+                    small_action(None, "Move into the app…", theme::quiet)
+                        .on_press_maybe(self.blocked.is_none().then_some(Message::Review(origin))),
+                );
+            }
+            notices.push(line.into());
+            if let Some(reason) = self.blocked_reason() {
+                notices.push(notice(MUTED, theme::LOCK, reason));
+            }
         }
         if instance.hooks {
             notices.push(notice(
@@ -548,7 +644,12 @@ impl App {
             words = words.push(
                 row![
                     icon(theme::LOCK, ICON_SMALL, MUTED),
-                    small(format!("Kept open by {} in its wrapper command.", permission.flag)).color(SOFT).width(Fill)
+                    small(format!(
+                        "Kept open by {}. Move it into the app to change it here.",
+                        Self::whose(instance).to_lowercase()
+                    ))
+                    .color(SOFT)
+                    .width(Fill)
                 ]
                 .spacing(S8),
             );
@@ -569,11 +670,15 @@ impl App {
             .into()
     }
 
+    fn whose(instance: &Instance) -> &'static str {
+        if instance.own { "This instance's own command" } else { "Prism's default command" }
+    }
+
     /// Paths and the instance's command, in mono, cut in the middle to fit.
     fn details<'a>(&'a self, instance: &'a Instance, width: f32) -> Element<'a, Message> {
         let command = match &instance.guard {
-            Guard::Own => "Its own command runs the sandbox".to_owned(),
-            Guard::Global => "Uses Prism's default command".to_owned(),
+            Guard::Own => "This instance's own command, which runs the sandbox".to_owned(),
+            Guard::Global => "Prism's default command, which runs the sandbox".to_owned(),
             Guard::Exposed(why) => why.clone(),
         };
         let label_width = theme::DETAIL_LABEL;
@@ -644,71 +749,137 @@ impl App {
             .into()
     }
 
-    fn dialog<'a>(&'a self, result: &'a Result<Vec<Step>, Refusal>, window: Size) -> Element<'a, Message> {
-        match result {
-            Err(refusal) => Self::frame_dialog(
-                AMBER,
-                CAUTION,
-                refusal.title.to_owned(),
-                column![
-                    body(self.short(&refusal.detail)).color(SOFT),
-                    small("Nothing in Prism was changed.").color(SOFT),
-                ]
-                .spacing(S8)
-                .into(),
-                vec![
-                    action(None, "Close", theme::secondary).on_press(Message::CloseDialog),
-                    action(None, "Try again", theme::primary).on_press(Message::Apply),
-                ],
-                window,
-            ),
-            Ok(steps) => {
-                let count = |outcome| steps.iter().filter(|step| step.outcome == outcome).count();
-                let (changed, failed) = (count(Outcome::Changed), count(Outcome::Failed));
-                let (color, symbol, heading_text) = match (failed, changed) {
-                    (0, 0) => (MINT, theme::DONE, "Already applied"),
-                    (0, _) => (MINT, theme::DONE, "Prism now runs the sandbox"),
-                    _ => (RED, theme::FAILED, "Applied, with problems"),
-                };
-                let summary = format!(
-                    "{changed} changed, {} already right, {} using Prism's command{}",
-                    count(Outcome::Unchanged),
-                    count(Outcome::Inherits),
-                    if failed > 0 { format!(", {failed} failed") } else { String::new() }
-                );
-                let mut list = column![small(summary).color(SOFT)].spacing(S12);
-                for step in steps {
-                    let (step_color, step_glyph) = match step.outcome {
-                        Outcome::Changed => (MINT, theme::ARROW),
-                        Outcome::Unchanged | Outcome::Inherits => (MUTED, theme::CHECK),
-                        Outcome::Failed => (RED, theme::FAILED),
-                    };
-                    list = list.push(
-                        row![
-                            small_badge(step_color, step_glyph),
-                            column![strong(&step.what), small(self.short(&step.detail)).color(SOFT)]
-                                .spacing(S4)
-                                .width(Fill),
-                        ]
-                        .spacing(S12)
-                        .align_y(Center),
-                    );
-                }
-                if changed > 0 {
-                    list = list.push(
-                        small("Each Prism file that changed has a one-time backup beside it, ending in .prism-sandbox.bak.")
-                            .color(SOFT),
-                    );
-                }
-                Self::frame_dialog(
-                    color,
-                    symbol,
-                    heading_text.to_owned(),
-                    list.into(),
-                    vec![action(None, "Done", theme::secondary).on_press(Message::CloseDialog)],
-                    window,
-                )
-            }
+    fn dialog<'a>(&'a self, dialog: &'a Dialog, window: Size) -> Element<'a, Message> {
+        match dialog {
+            Dialog::Review { plan, ticked, error } => self.review_dialog(plan, ticked, error, window),
+            Dialog::Result { error } => self.result_dialog(error.as_deref(), window),
         }
+    }
+
+    /// Step 2 of SPEC.md §4.2: every pending change with a checkbox.
+    fn review_dialog<'a>(
+        &'a self,
+        plan: &'a crate::prism::Plan,
+        ticked: &'a [ChangeId],
+        error: &'a Option<String>,
+        window: Size,
+    ) -> Element<'a, Message> {
+        let width = theme::DIALOG_MAX.min(window.width - 2.0 * S16) - 2.0 * S24;
+        let mut list = column![
+            small("Nothing is written until you confirm. Each Prism file gets a one-time backup beside it.")
+                .color(SOFT)
+        ]
+        .spacing(S16);
+        if let Some(error) = error {
+            list = list.push(notice(RED, theme::FAILED, self.short(error)));
+        }
+        for change in &plan.changes {
+            let on = ticked.contains(&change.id);
+            let locked = plan.locked(&change.id, ticked);
+            let id = change.id.clone();
+            let tick = checkbox(on)
+                .label(change.title.as_str())
+                .on_toggle_maybe((!locked).then(|| move |on| Message::Pick(id.clone(), on)))
+                .text_size(theme::BODY_SIZE)
+                .spacing(S12)
+                .style(theme::tick)
+                .width(Fill);
+            let file = self.tilde(&change.file);
+            let mut facts = column![tip(mono(middle(&file, mono_fits(width - S32))).color(MUTED), file)].spacing(S4);
+            if change.id != ChangeId::Script {
+                let from_to = format!("{} → {}", self.short(&change.old), self.short(&change.new));
+                facts = facts.push(mono(from_to).color(SOFT));
+            } else {
+                facts = facts.push(small(format!("Now {}; after: {}.", change.old, change.new)).color(SOFT));
+            }
+            if !change.effect.is_empty() {
+                facts = facts.push(small(&change.effect).color(SOFT));
+            }
+            if !change.affects.is_empty() {
+                let names = change.affects.join(", ");
+                facts = facts.push(small(format!("Reaches {} instances: {names}.", change.affects.len())).color(SOFT));
+            }
+            for (key, value) in &change.copied {
+                facts = facts.push(mono(format!("{key}={value}")).color(SOFT));
+            }
+            if locked {
+                facts = facts.push(notice(MUTED, theme::LOCK, "Needed by the commands you ticked.".to_owned()));
+            }
+            list =
+                list.push(column![tick, container(facts).padding(Padding { left: S32, ..Padding::ZERO })].spacing(S4));
+        }
+        let count = ticked.len();
+        let label = format!("Make {count} change{}", if count == 1 { "" } else { "s" });
+        let ready = count > 0 && self.blocked.is_none();
+        if let Some(reason) = self.blocked_reason() {
+            list = list.push(notice(AMBER, CAUTION, reason));
+        }
+        Self::frame_dialog(
+            MINT,
+            theme::SHIELD,
+            "Review changes to Prism".to_owned(),
+            list.into(),
+            vec![
+                action(None, "Cancel", theme::secondary).on_press(Message::CloseDialog),
+                action(None, label, theme::primary).on_press_maybe(ready.then_some(Message::Confirm)),
+            ],
+            window,
+        )
+    }
+
+    /// Step 4: failed first, then changed, with Undo.
+    fn result_dialog<'a>(&'a self, error: Option<&'a str>, window: Size) -> Element<'a, Message> {
+        let Some(report) = &self.last else {
+            return space().into();
+        };
+        let (failed, changed) = (report.failed(), report.changed());
+        let (color, symbol, heading_text) = match (failed, report.undone) {
+            (0, true) => (MINT, theme::DONE, "Changes undone".to_owned()),
+            (0, false) if changed == 1 => (MINT, theme::DONE, "Made 1 change".to_owned()),
+            (0, false) => (MINT, theme::DONE, format!("Made {changed} changes")),
+            (_, true) => (RED, theme::FAILED, "Some changes couldn't be undone".to_owned()),
+            (_, false) => (RED, theme::FAILED, "Some changes failed".to_owned()),
+        };
+        let mut list = column![].spacing(S12);
+        if let Some(error) = error {
+            list = list.push(notice(RED, theme::FAILED, self.short(error)));
+        }
+        for row in &report.rows {
+            let (row_color, row_glyph) = match row.outcome {
+                Outcome::Changed => (MINT, theme::CHECK),
+                Outcome::Failed => (RED, theme::FAILED),
+            };
+            list = list.push(
+                row![
+                    small_badge(row_color, row_glyph),
+                    column![strong(&row.what), small(self.short(&row.detail)).color(SOFT)].spacing(S4).width(Fill),
+                ]
+                .spacing(S12)
+                .align_y(Center),
+            );
+        }
+        if report.untouched > 0 {
+            let line = match report.untouched {
+                1 => "1 change left as it was. It stays in the list of things to fix.".to_owned(),
+                n => format!("{n} changes left as they were. They stay in the list of things to fix."),
+            };
+            list = list.push(notice(MUTED, theme::INFO, line));
+        }
+        if changed > 0 && !report.undone {
+            list = list.push(notice(
+                MUTED,
+                theme::INFO,
+                "Takes effect at each instance's next launch. Each changed Prism file also has a one-time backup ending in .prism-sandbox.bak.".to_owned(),
+            ));
+        }
+        let mut buttons = Vec::new();
+        if !report.undo.is_empty() {
+            buttons.push(
+                action(Some(theme::UNDO), "Undo", theme::quiet)
+                    .on_press_maybe(self.blocked.is_none().then_some(Message::Undo)),
+            );
+        }
+        buttons.push(action(None, "Done", theme::secondary).on_press(Message::CloseDialog));
+        Self::frame_dialog(color, symbol, heading_text, list.into(), buttons, window)
     }
 }

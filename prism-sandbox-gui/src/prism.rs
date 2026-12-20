@@ -1,8 +1,10 @@
-//! Prism Launcher's own settings: which wrapper command each instance runs,
-//! and "Apply to Prism", which points all of them at the sandbox.
+//! Prism Launcher's own settings: which command each instance runs, the
+//! changes that would point them at the sandbox, and undoing those changes.
 //!
-//! These files are the user's data. Only the `WrapperCommand` line is ever
-//! changed, and never while Prism runs, because Prism rewrites them on exit.
+//! These files are the user's data. Only `WrapperCommand` is changed, plus,
+//! for an instance given its own command, `OverrideCommands`,
+//! `PreLaunchCommand` and `PostExitCommand`. Never while Prism runs, because
+//! Prism rewrites them on exit.
 
 use std::fs;
 use std::io::{self, Write};
@@ -12,9 +14,12 @@ use std::path::{Path, PathBuf};
 
 use crate::Options;
 
-/// The wrapper this app was built with. Apply installs exactly this version.
+/// The wrapper this app was built with. It installs exactly this version.
 pub const WRAPPER: &str = include_str!("../../prism-sandbox");
 const KEY: &str = "WrapperCommand";
+const OVERRIDE: &str = "OverrideCommands";
+const PRE: &str = "PreLaunchCommand";
+const POST: &str = "PostExitCommand";
 
 /// What a wrapper command does, judged against the installed wrapper's path.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,9 +32,9 @@ pub enum Wrap {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Guard {
-    /// Uses Prism's global wrapper command, which is the sandbox.
+    /// Uses Prism's default command, which is the sandbox.
     Global,
-    /// Overrides Prism's commands with its own, which is the sandbox.
+    /// Has its own command, which is the sandbox.
     Own,
     /// Launches without the sandbox. The text says why.
     Exposed(String),
@@ -46,6 +51,8 @@ pub struct Instance {
     pub flags: Options,
     /// Has its own pre-launch or post-exit command. Those run outside the sandbox.
     pub hooks: bool,
+    /// "Override commands" is on: the instance runs its own command.
+    pub own: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +66,8 @@ pub struct Prism {
     pub wrapper: PathBuf,
     pub installed: Installed,
     pub global: Wrap,
+    /// `prismlauncher.cfg` exists. Prism writes it the first time it runs.
+    pub configured: bool,
     pub instances: Vec<Instance>,
     pub error: Option<String>,
 }
@@ -74,13 +83,13 @@ impl Prism {
         let command = wrapper.to_string_lossy();
         let root = home.join(".local/share/PrismLauncher");
         let mut error = None;
-        let global = match fs::read_to_string(root.join("prismlauncher.cfg")) {
-            Ok(cfg) => classify(&value(&cfg, KEY), &command),
+        let (global, configured) = match fs::read_to_string(root.join("prismlauncher.cfg")) {
+            Ok(cfg) => (classify(&value(&cfg, KEY), &command), true),
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
                     error = Some(format!("Cannot read {}: {err}", root.join("prismlauncher.cfg").display()));
                 }
-                Wrap::Empty
+                (Wrap::Empty, false)
             }
         };
         let mut instances = Vec::new();
@@ -89,40 +98,32 @@ impl Prism {
                 // Instances are folders with an instance.cfg.
                 let cfg = fs::read_to_string(entry.path().join("instance.cfg")).ok()?;
                 let folder = entry.file_name().into_string().ok()?;
-                let own = value(&cfg, "OverrideCommands") == "true";
-                let (wrap, whose) =
-                    if own { (classify(&value(&cfg, KEY), &command), "Its own") } else { (global.clone(), "Prism's") };
+                let own = value(&cfg, OVERRIDE) == "true";
+                let (wrap, whose) = if own {
+                    (classify(&value(&cfg, KEY), &command), "This instance's own command")
+                } else {
+                    (global.clone(), "Prism's default command")
+                };
                 let (guard, flags) = match wrap {
                     Wrap::Sandbox(flags) => (if own { Guard::Own } else { Guard::Global }, flags),
-                    Wrap::Empty => (Guard::Exposed(format!("{whose} wrapper command is empty.")), Options::default()),
+                    Wrap::Empty => (Guard::Exposed(format!("{whose} is empty.")), Options::default()),
                     Wrap::Other(other) => {
-                        (Guard::Exposed(format!("{whose} wrapper command is \"{other}\".")), Options::default())
+                        (Guard::Exposed(format!("{whose} runs \"{other}\" instead.")), Options::default())
                     }
                 };
                 let name = Some(value(&cfg, "name")).filter(|name| !name.is_empty()).unwrap_or_else(|| folder.clone());
-                let hooks =
-                    own && ["PreLaunchCommand", "PostExitCommand"].iter().any(|key| !value(&cfg, key).is_empty());
-                Some(Instance { meta: pack_meta(&entry.path()), folder, name, guard, flags, hooks })
+                let hooks = own && [PRE, POST].iter().any(|key| !value(&cfg, key).is_empty());
+                Some(Instance { meta: pack_meta(&entry.path()), folder, name, guard, flags, hooks, own })
             })),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => error = Some(format!("Cannot read {}: {err}", root.join("instances").display())),
         }
         instances.sort_by_key(|instance| instance.name.to_lowercase());
-        Prism { wrapper, installed, global, instances, error }
+        Prism { wrapper, installed, global, configured, instances, error }
     }
 
     pub fn exposed(&self) -> usize {
         self.instances.iter().filter(|instance| matches!(instance.guard, Guard::Exposed(_))).count()
-    }
-
-    /// True when Apply would change something.
-    pub fn needs_apply(&self) -> bool {
-        self.installed != Installed::Current
-            || self.global != Wrap::Sandbox(Options::default())
-            || self
-                .instances
-                .iter()
-                .any(|instance| matches!(instance.guard, Guard::Exposed(_)) || instance.flags != Options::default())
     }
 }
 
@@ -195,39 +196,52 @@ fn locate(text: &str, key: &str) -> (Option<Range<usize>>, usize) {
 
 /// The value of a General key, or an empty string if the key is missing.
 fn value(text: &str, key: &str) -> String {
-    let Some(range) = locate(text, key).0 else {
-        return String::new();
-    };
-    let raw = text[range].split_once('=').map_or("", |(_, raw)| raw.trim());
+    let raw = raw_value(text, key);
     // shortcut: undoes only the quoting Qt adds around commas and quotes, not
     // its \x escapes. Enough to recognise a command; upgrade if values are ever shown raw.
     match raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
         Some(quoted) => quoted.replace("\\\"", "\"").replace("\\\\", "\\"),
-        None => raw.to_owned(),
+        None => raw,
     }
 }
 
-/// The text with General's `key` set to `new`, or `None` if it already is.
-/// Every other byte stays as it was.
-fn with_value(text: &str, key: &str, new: &str) -> Option<String> {
-    if value(text, key) == new && locate(text, key).0.is_some() {
-        return None;
-    }
+/// A General key's value exactly as the file spells it, quotes and escapes included.
+fn raw_value(text: &str, key: &str) -> String {
+    line(text, key).and_then(|line| line.split_once('=').map(|(_, raw)| raw.trim().to_owned())).unwrap_or_default()
+}
+
+/// A General key's line without its line ending, if the key is there.
+fn line(text: &str, key: &str) -> Option<String> {
+    locate(text, key).0.map(|range| text[range].trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// The text with General's `key` line replaced by `new`, added if missing, or
+/// removed if `new` is `None`. Every other byte stays as it was.
+fn with_line(text: &str, key: &str, new: Option<&str>) -> String {
     let (found, insert_at) = locate(text, key);
-    Some(match found {
-        Some(range) => {
-            let line = &text[range.clone()];
-            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
-            format!("{}{key}={new}{ending}{}", &text[..range.start], &text[range.end..])
+    match (found, new) {
+        (Some(range), Some(new)) => {
+            let old = &text[range.clone()];
+            let ending = &old[old.trim_end_matches(['\r', '\n']).len()..];
+            format!("{}{new}{ending}{}", &text[..range.start], &text[range.end..])
         }
-        None => {
+        (Some(range), None) => format!("{}{}", &text[..range.start], &text[range.end..]),
+        (None, Some(new)) => {
             let (before, after) = text.split_at(insert_at);
             let header =
                 if text.lines().any(|line| line.trim() == "[General]") || insert_at > 0 { "" } else { "[General]\n" };
             let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
-            format!("{before}{gap}{header}{key}={new}\n{after}")
+            format!("{before}{gap}{header}{new}\n{after}")
         }
-    })
+        (None, None) => text.to_owned(),
+    }
+}
+
+/// The text with General's `key` set to `new`, or `None` if it already is.
+#[cfg(test)]
+fn with_value(text: &str, key: &str, new: &str) -> Option<String> {
+    (value(text, key) != new || locate(text, key).0.is_none())
+        .then(|| with_line(text, key, Some(&format!("{key}={new}"))))
 }
 
 fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
@@ -240,24 +254,6 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     file.write_all(contents)?;
     file.sync_all()?;
     fs::rename(&temp, path)
-}
-
-/// Points a cfg file's General `WrapperCommand` at `command`. Returns the old
-/// value if the file changed. The first change leaves a `.prism-sandbox.bak` copy.
-fn set_wrapper(path: &Path, command: &str) -> io::Result<Option<String>> {
-    // Follow a symlinked cfg (dotfile managers), or the rename would replace the link.
-    let path = fs::canonicalize(path)?;
-    let text = fs::read_to_string(&path)?;
-    let Some(updated) = with_value(&text, KEY, command) else {
-        return Ok(None);
-    };
-    let mut backup = path.clone().into_os_string();
-    backup.push(".prism-sandbox.bak");
-    if !Path::new(&backup).exists() {
-        fs::copy(&path, &backup)?;
-    }
-    write_atomic(&path, updated.as_bytes(), fs::metadata(&path)?.permissions().mode())?;
-    Ok(Some(value(&text, KEY)))
 }
 
 /// True if a Prism Launcher process exists. `proc` is `/proc`.
@@ -274,111 +270,446 @@ pub fn is_running(proc: &Path) -> bool {
     })
 }
 
+/// One change to Prism, as listed in the review.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeId {
+    /// Install or update the sandbox script.
+    Script,
+    /// Set Prism's default command to the script.
+    Default,
+    /// Set this instance's own command to the script ("override commands" is on).
+    Own(String),
+    /// Turn "override commands" on for this instance and set its command.
+    Adopt(String),
+    /// Its command is the script plus flags: move the flags into the app.
+    MoveFlags(String),
+}
+
+impl ChangeId {
+    /// The instance folder this change is for, if it is for one.
+    pub fn folder(&self) -> Option<&str> {
+        match self {
+            ChangeId::Own(folder) | ChangeId::Adopt(folder) | ChangeId::MoveFlags(folder) => Some(folder),
+            ChangeId::Script | ChangeId::Default => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub id: ChangeId,
+    /// "Set Prism's default command".
+    pub title: String,
+    /// The file it writes.
+    pub file: PathBuf,
+    pub old: String,
+    pub new: String,
+    /// What else happens, in plain words. Empty if nothing.
+    pub effect: String,
+    /// Default command: the instances it reaches, by name.
+    pub affects: Vec<String>,
+    /// Adopt: the global pre-launch and post-exit commands it copies, as written.
+    pub copied: Vec<(&'static str, String)>,
+    /// Flags that move into the settings file first, per instance folder.
+    pub moves: Vec<(String, Options)>,
+    /// Key lines this change writes into `file`. `None` removes the key.
+    lines: Vec<(&'static str, Option<String>)>,
+}
+
+/// Why no change to Prism can be made right now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Blocked {
+    /// The home path needs quoting in Prism's files. The text says what to do instead.
+    Path(String),
+    Running,
+}
+
+/// The changes that would make every instance launch through the sandbox.
+pub struct Plan {
+    pub changes: Vec<Change>,
+    /// Whether the installed script can't run, so command changes need it installed.
+    pub script_required: bool,
+}
+
+/// The sandbox path as it goes into Prism's files, or why it can't.
+fn command(home: &Path) -> Result<String, Blocked> {
+    let wrapper = home.join(".local/bin/prism-sandbox");
+    // Prism splits the command on spaces and expands $VARIABLES, and Qt quotes
+    // or escapes the rest. Only write a path that needs none of that.
+    wrapper
+        .to_str()
+        .filter(|path| path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c)))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Blocked::Path(format!(
+                "{} has a space or another character that Prism's settings would need to quote. Install the \
+                 script by hand at a path with only letters, digits and / . _ - + @, then set it in Prism under \
+                 Settings > Custom commands.",
+                wrapper.display()
+            ))
+        })
+}
+
+/// Whether changes to Prism can be made now.
+pub fn blocked(home: &Path, proc: &Path) -> Option<Blocked> {
+    command(home).err().or_else(|| is_running(proc).then_some(Blocked::Running))
+}
+
+fn shown(value: &str) -> String {
+    if value.is_empty() { "empty".to_owned() } else { value.to_owned() }
+}
+
+fn names_flags(flags: Options) -> String {
+    let names = [(flags.keep_saves, "--keep-saves"), (flags.online, "--online"), (flags.audio, "--audio")];
+    names.iter().filter(|(on, _)| *on).map(|(_, flag)| *flag).collect::<Vec<_>>().join(" ")
+}
+
+/// Works out every pending change. Reads the files again, so it is current.
+pub fn plan(home: &Path) -> Plan {
+    let prism = Prism::read(home);
+    let script_required = prism.installed == Installed::Missing || !is_executable(&prism.wrapper);
+    let mut changes = Vec::new();
+    let Ok(command) = command(home) else {
+        return Plan { changes, script_required };
+    };
+    let root = home.join(".local/share/PrismLauncher");
+    if prism.installed != Installed::Current {
+        let (title, old) = match prism.installed {
+            Installed::Missing => ("Install the sandbox script", "missing"),
+            _ => ("Update the sandbox script", "another version"),
+        };
+        changes.push(Change {
+            id: ChangeId::Script,
+            title: title.to_owned(),
+            file: prism.wrapper.clone(),
+            old: old.to_owned(),
+            new: "this app's version".to_owned(),
+            effect: String::new(),
+            affects: Vec::new(),
+            copied: Vec::new(),
+            moves: Vec::new(),
+            lines: Vec::new(),
+        });
+    }
+    let cfg = root.join("prismlauncher.cfg");
+    let global_text = fs::read_to_string(&cfg).unwrap_or_default();
+    let global = value(&global_text, KEY);
+    let inheriting: Vec<&Instance> = prism.instances.iter().filter(|instance| !instance.own).collect();
+    if prism.configured && global != command {
+        let global_flags = match &prism.global {
+            Wrap::Sandbox(flags) => *flags,
+            _ => Options::default(),
+        };
+        let effect = match &prism.global {
+            Wrap::Other(other) => format!("\"{other}\" will no longer run for these instances."),
+            Wrap::Sandbox(_) => format!(
+                "{} moves into this app for these instances, so nothing that is open closes.",
+                names_flags(global_flags)
+            ),
+            Wrap::Empty => String::new(),
+        };
+        let moves = if global_flags == Options::default() {
+            Vec::new()
+        } else {
+            inheriting.iter().map(|instance| (instance.folder.clone(), global_flags)).collect()
+        };
+        changes.push(Change {
+            id: ChangeId::Default,
+            title: "Set Prism's default command".to_owned(),
+            file: cfg.clone(),
+            old: shown(&global),
+            new: command.clone(),
+            effect,
+            affects: inheriting.iter().map(|instance| instance.name.clone()).collect(),
+            copied: Vec::new(),
+            moves,
+            lines: vec![(KEY, Some(format!("{KEY}={command}")))],
+        });
+    }
+    for instance in &prism.instances {
+        let path = root.join("instances").join(&instance.folder).join("instance.cfg");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let own_command = value(&text, KEY);
+        let base = |id, title: &str, old: String, effect: String| Change {
+            id,
+            title: format!("{title}: {}", instance.name),
+            file: path.clone(),
+            old,
+            new: command.clone(),
+            effect,
+            affects: Vec::new(),
+            copied: Vec::new(),
+            moves: Vec::new(),
+            lines: vec![(KEY, Some(format!("{KEY}={command}")))],
+        };
+        match (&instance.guard, instance.own) {
+            (Guard::Exposed(_), true) => {
+                let effect = if own_command.is_empty() {
+                    String::new()
+                } else {
+                    format!("\"{own_command}\" will no longer run for this instance.")
+                };
+                changes.push(base(
+                    ChangeId::Own(instance.folder.clone()),
+                    "Set this instance's own command",
+                    shown(&own_command),
+                    effect,
+                ));
+            }
+            (Guard::Exposed(_), false) => {
+                let copied: Vec<_> = [PRE, POST]
+                    .into_iter()
+                    .map(|key| (key, raw_value(&global_text, key)))
+                    .filter(|(_, raw)| !raw.is_empty())
+                    .collect();
+                let mut effect = "Turns on \"override commands\" for this instance in Prism.".to_owned();
+                if !global.is_empty() {
+                    effect += &format!(" \"{global}\" will no longer run for it.");
+                }
+                if !copied.is_empty() {
+                    effect += " Prism's global pre-launch and post-exit commands are copied into it, because Prism \
+                               skips them for an instance with its own commands. Later edits to the global \
+                               commands will not reach this instance.";
+                }
+                let mut change = base(
+                    ChangeId::Adopt(instance.folder.clone()),
+                    "Give this instance its own command",
+                    format!("Prism's default command ({})", shown(&global)),
+                    effect,
+                );
+                change.lines =
+                    vec![(OVERRIDE, Some(format!("{OVERRIDE}=true"))), (KEY, Some(format!("{KEY}={command}")))];
+                for key in [PRE, POST] {
+                    let raw = raw_value(&global_text, key);
+                    change.lines.push((key, (!raw.is_empty()).then(|| format!("{key}={raw}"))));
+                }
+                change.copied = copied;
+                changes.push(change);
+            }
+            (Guard::Own, _) if instance.flags != Options::default() => {
+                let mut change = base(
+                    ChangeId::MoveFlags(instance.folder.clone()),
+                    "Move this instance's flags into the app",
+                    own_command.clone(),
+                    format!(
+                        "{} moves into this app, so nothing that is open closes and you can change it here.",
+                        names_flags(instance.flags)
+                    ),
+                );
+                change.moves = vec![(instance.folder.clone(), instance.flags)];
+                changes.push(change);
+            }
+            _ => {}
+        }
+    }
+    Plan { changes, script_required }
+}
+
+impl Plan {
+    pub fn get(&self, id: &ChangeId) -> Option<&Change> {
+        self.changes.iter().find(|change| &change.id == id)
+    }
+
+    /// Whether `id` can be unticked while `ticked` holds the rest: the script
+    /// is locked on while any command change needs it.
+    pub fn locked(&self, id: &ChangeId, ticked: &[ChangeId]) -> bool {
+        *id == ChangeId::Script && self.script_required && ticked.iter().any(|other| *other != ChangeId::Script)
+    }
+
+    /// `ticked` with `id` turned on or off, keeping alternatives apart: an
+    /// instance gets either the default command or its own, never both.
+    pub fn toggle(&self, ticked: &[ChangeId], id: &ChangeId, on: bool) -> Vec<ChangeId> {
+        let mut next: Vec<ChangeId> = ticked.iter().filter(|other| *other != id).cloned().collect();
+        if on {
+            match id {
+                ChangeId::Default => next.retain(|other| !matches!(other, ChangeId::Adopt(_))),
+                ChangeId::Adopt(_) => next.retain(|other| *other != ChangeId::Default),
+                _ => {}
+            }
+            next.push(id.clone());
+        }
+        self.settle(next)
+    }
+
+    /// Adds the script when a command change needs it, in plan order.
+    fn settle(&self, mut ticked: Vec<ChangeId>) -> Vec<ChangeId> {
+        if self.get(&ChangeId::Script).is_some() && self.locked(&ChangeId::Script, &ticked) {
+            ticked.push(ChangeId::Script);
+        }
+        self.changes.iter().map(|change| change.id.clone()).filter(|id| ticked.contains(id)).collect()
+    }
+
+    /// Everything except the per-instance alternatives to the default command.
+    pub fn all(&self) -> Vec<ChangeId> {
+        let ids = self.changes.iter().map(|change| change.id.clone());
+        let has_default = self.get(&ChangeId::Default).is_some();
+        self.settle(ids.filter(|id| !(has_default && matches!(id, ChangeId::Adopt(_)))).collect())
+    }
+
+    /// The changes for one instance: its own command, or its flags.
+    pub fn for_instance(&self, folder: &str) -> Vec<ChangeId> {
+        let ids = self.changes.iter().map(|change| change.id.clone());
+        self.settle(ids.filter(|id| id.folder() == Some(folder)).collect())
+    }
+
+    pub fn script(&self) -> Vec<ChangeId> {
+        self.settle(vec![ChangeId::Script])
+    }
+
+    /// Flags to move into the settings file before `ticked` is written.
+    pub fn moves(&self, ticked: &[ChangeId]) -> Vec<(String, Options)> {
+        ticked.iter().filter_map(|id| self.get(id)).flat_map(|change| change.moves.clone()).collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
     Changed,
-    Unchanged,
-    /// Left alone on purpose: the instance uses Prism's wrapper command.
-    Inherits,
     Failed,
 }
 
+/// One line of a result, per file the run touched.
 #[derive(Clone, Debug)]
-pub struct Step {
+pub struct Row {
     pub outcome: Outcome,
+    /// The instance's name, "Sandbox script" or "Prism's default command".
     pub what: String,
     pub detail: String,
 }
 
-/// Why Apply did nothing at all.
+/// How to put one file back: each key's line before and after the run.
 #[derive(Clone, Debug)]
-pub struct Refusal {
-    pub title: &'static str,
-    pub detail: String,
+pub struct Restore {
+    path: PathBuf,
+    what: String,
+    lines: Vec<(&'static str, Option<String>, Option<String>)>,
 }
 
-/// Installs the wrapper and makes every instance launch through it. Safe to
-/// repeat: a second run changes nothing.
-pub fn apply(home: &Path, proc: &Path) -> Result<Vec<Step>, Refusal> {
-    let wrapper = home.join(".local/bin/prism-sandbox");
-    // Prism splits the command on spaces and expands $VARIABLES, and Qt quotes
-    // or escapes the rest. Only write a path that needs none of that.
-    let command = wrapper
-        .to_str()
-        .filter(|path| path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c)))
-        .ok_or_else(|| Refusal {
-            title: "This home folder's path can't be used",
-            detail: format!(
-                "{} has a space or another character that Prism's settings file would need to quote. \
-                 Only letters, digits and / . _ - + @ are safe. Install the wrapper by hand at a simpler \
-                 path and set it in Prism under Settings > Custom Commands.",
-                wrapper.display()
-            ),
-        })?;
-    if is_running(proc) {
-        return Err(Refusal {
-            title: "Close Prism Launcher first",
-            detail: "Prism is running. It rewrites its settings when it exits, which would undo this. \
-                     Close it, then apply again."
-                .to_owned(),
-        });
-    }
-    let root = home.join(".local/share/PrismLauncher");
-    let cfg = root.join("prismlauncher.cfg");
-    if !cfg.is_file() {
-        return Err(Refusal {
-            title: "Prism's settings weren't found",
-            detail: format!("{} does not exist. Start Prism Launcher once, close it, then apply again.", cfg.display()),
-        });
+/// What a confirmed run did, and how to undo it.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub rows: Vec<Row>,
+    /// Pending changes left unticked, for the collapsed line.
+    pub untouched: usize,
+    pub undo: Vec<Restore>,
+    /// This report is the undo of an earlier one.
+    pub undone: bool,
+}
+
+impl Report {
+    pub fn failed(&self) -> usize {
+        self.rows.iter().filter(|row| row.outcome == Outcome::Failed).count()
     }
 
-    let mut steps = Vec::new();
-    let Prism { installed, instances, .. } = Prism::read(home);
-    if installed == Installed::Current {
-        steps.push(Step {
-            outcome: Outcome::Unchanged,
-            what: "Wrapper".to_owned(),
-            detail: format!("{command} is up to date"),
-        });
-    } else {
-        fs::create_dir_all(home.join(".local/bin"))
-            .and_then(|()| write_atomic(&wrapper, WRAPPER.as_bytes(), 0o755))
-            .map_err(|err| Refusal {
-                title: "The wrapper couldn't be installed",
-                detail: format!("{command}: {err}"),
-            })?;
-        let verb = if installed == Installed::Missing { "Installed" } else { "Updated" };
-        steps.push(Step { outcome: Outcome::Changed, what: "Wrapper".to_owned(), detail: format!("{verb} {command}") });
+    pub fn changed(&self) -> usize {
+        self.rows.iter().filter(|row| row.outcome == Outcome::Changed).count()
     }
+}
 
-    let mut point = |what: String, path: &Path, noun: &str| {
-        let (outcome, detail) = match set_wrapper(path, command) {
-            Ok(None) => (Outcome::Unchanged, format!("{noun} already runs the sandbox")),
-            Ok(Some(old)) if old.is_empty() => (Outcome::Changed, format!("{noun} now runs the sandbox. It was empty")),
-            Ok(Some(old)) => (Outcome::Changed, format!("{noun} now runs the sandbox. It was \"{old}\"")),
-            Err(err) => (Outcome::Failed, format!("{}: {err}", path.display())),
-        };
-        steps.push(Step { outcome, what, detail });
-    };
-    point("Prism".to_owned(), &cfg, "The global wrapper command");
-    let mut inherits = Vec::new();
-    for instance in instances {
-        let path = root.join("instances").join(&instance.folder).join("instance.cfg");
-        // Turning OverrideCommands on would silently drop Prism's global
-        // pre-launch and post-exit commands for the instance, so only
-        // instances that already override get their own command set.
-        if fs::read_to_string(&path).is_ok_and(|text| value(&text, "OverrideCommands") == "true") {
-            point(instance.name, &path, "Its own wrapper command");
-        } else {
-            inherits.push(Step {
-                outcome: Outcome::Inherits,
-                what: instance.name,
-                detail: "Uses Prism's wrapper command".to_owned(),
-            });
+/// Writes `lines` into the cfg at `path`. Returns the restore record, or
+/// `None` if the file already had them. The first change leaves a
+/// `.prism-sandbox.bak` copy beside it.
+fn set_lines(path: &Path, lines: &[(&'static str, Option<String>)], what: &str) -> io::Result<Option<Restore>> {
+    // Follow a symlinked cfg (dotfile managers), or the rename would replace the link.
+    let path = fs::canonicalize(path)?;
+    let text = fs::read_to_string(&path)?;
+    let mut updated = text.clone();
+    let mut record = Vec::new();
+    for (key, new) in lines {
+        let old = line(&text, key);
+        if old.as_deref().map(str::trim) != new.as_deref() {
+            updated = with_line(&updated, key, new.as_deref());
         }
+        record.push((*key, old, line(&updated, key)));
     }
-    steps.extend(inherits);
-    Ok(steps)
+    if updated == text {
+        return Ok(None);
+    }
+    let mut backup = path.clone().into_os_string();
+    backup.push(".prism-sandbox.bak");
+    if !Path::new(&backup).exists() {
+        fs::copy(&path, &backup)?;
+    }
+    write_atomic(&path, updated.as_bytes(), fs::metadata(&path)?.permissions().mode())?;
+    Ok(Some(Restore { path, what: what.to_owned(), lines: record }))
+}
+
+/// Makes the `ticked` changes of `plan`, in the order SPEC.md §4.2 sets:
+/// script, `prismlauncher.cfg`, then each `instance.cfg`. The caller checks
+/// `blocked` and moves flags into the settings file first. A failed file is
+/// reported and the rest continue.
+pub fn apply(home: &Path, plan: &Plan, ticked: &[ChangeId]) -> Report {
+    let wrapper = home.join(".local/bin/prism-sandbox");
+    let mut rows = Vec::new();
+    let mut undo = Vec::new();
+    for change in plan.changes.iter().filter(|change| ticked.contains(&change.id)) {
+        let what = match &change.id {
+            ChangeId::Script => "Sandbox script".to_owned(),
+            ChangeId::Default => "Prism's default command".to_owned(),
+            _ => change.title.split_once(": ").map_or(change.title.clone(), |(_, name)| name.to_owned()),
+        };
+        let row = if change.id == ChangeId::Script {
+            match fs::create_dir_all(home.join(".local/bin"))
+                .and_then(|()| write_atomic(&wrapper, WRAPPER.as_bytes(), 0o755))
+            {
+                Ok(()) => {
+                    Row { outcome: Outcome::Changed, what, detail: format!("{} {}", change.title, wrapper.display()) }
+                }
+                Err(err) => Row { outcome: Outcome::Failed, what, detail: format!("{}: {err}", wrapper.display()) },
+            }
+        } else {
+            match set_lines(&change.file, &change.lines, &what) {
+                Ok(restore) => {
+                    undo.extend(restore);
+                    let detail = match &change.id {
+                        ChangeId::Adopt(_) => "Now has its own command, which runs the sandbox".to_owned(),
+                        ChangeId::MoveFlags(_) => {
+                            format!("Its flags moved into the app. It was \"{}\"", change.old)
+                        }
+                        _ => format!("Now runs the sandbox. It was {}", quoted(&change.old)),
+                    };
+                    Row { outcome: Outcome::Changed, what, detail }
+                }
+                Err(err) => Row { outcome: Outcome::Failed, what, detail: format!("{}: {err}", change.file.display()) },
+            }
+        };
+        rows.push(row);
+    }
+    // Failed first, then changed.
+    rows.sort_by_key(|row| row.outcome != Outcome::Failed);
+    Report { rows, untouched: plan.changes.len() - ticked.len().min(plan.changes.len()), undo, undone: false }
+}
+
+fn quoted(value: &str) -> String {
+    if value == "empty" { "empty".to_owned() } else { format!("\"{value}\"") }
+}
+
+/// Puts back every line `report` changed, file by file. A file edited since
+/// is left alone and reported. The caller checks that Prism is closed.
+pub fn undo(report: &Report) -> Report {
+    let mut rows = Vec::new();
+    for restore in &report.undo {
+        let result = fs::read_to_string(&restore.path).and_then(|text| {
+            if restore.lines.iter().any(|(key, _, new)| line(&text, key) != *new) {
+                return Ok(false);
+            }
+            let old = restore.lines.iter().fold(text, |text, (key, old, _)| with_line(&text, key, old.as_deref()));
+            write_atomic(&restore.path, old.as_bytes(), fs::metadata(&restore.path)?.permissions().mode())?;
+            Ok(true)
+        });
+        let what = restore.what.clone();
+        rows.push(match result {
+            Ok(true) => Row { outcome: Outcome::Changed, what, detail: "Put back as it was".to_owned() },
+            Ok(false) => Row {
+                outcome: Outcome::Failed,
+                what,
+                detail: format!("{} changed since, so it was left alone", restore.path.display()),
+            },
+            Err(err) => Row { outcome: Outcome::Failed, what, detail: format!("{}: {err}", restore.path.display()) },
+        });
+    }
+    rows.sort_by_key(|row| row.outcome != Outcome::Failed);
+    Report { rows, untouched: 0, undo: Vec::new(), undone: true }
 }
 
 #[cfg(test)]
@@ -401,83 +732,194 @@ mod tests {
         home
     }
 
-    fn run(home: &tempfile::TempDir) -> Result<Vec<Step>, Refusal> {
-        apply(home.path(), &home.path().join("proc"))
-    }
-
     fn read(home: &tempfile::TempDir, file: &str) -> String {
         fs::read_to_string(home.path().join(".local/share/PrismLauncher").join(file)).unwrap()
     }
 
-    #[test]
-    fn apply_changes_only_the_general_wrapper_command() {
-        let own = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\r\nname=Own\r\n";
-        let inherits = "[General]\nOverrideCommands=false\nWrapperCommand=gamemoderun\nname=Inherits\n";
-        let home = home(GLOBAL, &[("own", own), ("inherits", inherits)]);
-        let wrapper = home.path().join(".local/bin/prism-sandbox");
-        let command = wrapper.to_str().unwrap();
+    fn command(home: &tempfile::TempDir) -> String {
+        home.path().join(".local/bin/prism-sandbox").to_str().unwrap().to_owned()
+    }
 
-        let steps = run(&home).unwrap();
+    fn ids(plan: &Plan) -> Vec<ChangeId> {
+        plan.changes.iter().map(|change| change.id.clone()).collect()
+    }
+
+    fn own(folder: &str) -> ChangeId {
+        ChangeId::Own(folder.to_owned())
+    }
+
+    fn adopt(folder: &str) -> ChangeId {
+        ChangeId::Adopt(folder.to_owned())
+    }
+
+    #[test]
+    fn plan_lists_each_pending_change_once() {
+        let mangohud = "[General]\nname=B\nOverrideCommands=true\nWrapperCommand=mangohud\n";
+        let home = home(GLOBAL, &[("a", "[General]\nname=A\n"), ("b", mangohud), ("c", "[General]\nname=C\n")]);
+        let plan = plan(home.path());
+        assert_eq!(ids(&plan), [ChangeId::Script, ChangeId::Default, adopt("a"), own("b"), adopt("c")]);
+        let default = plan.get(&ChangeId::Default).unwrap();
+        assert_eq!((default.old.as_str(), default.affects.clone()), ("mangohud --dlsym", vec!["A".into(), "C".into()]));
+        assert!(default.effect.contains("mangohud --dlsym"));
+        assert!(plan.get(&own("b")).unwrap().effect.contains("mangohud"));
+        assert!(plan.script_required);
+
+        // From the banner: the default command, not the per-instance alternatives.
+        assert_eq!(plan.all(), [ChangeId::Script, ChangeId::Default, own("b")]);
+        // From a page: that instance only, plus the script it needs.
+        assert_eq!(plan.for_instance("a"), [ChangeId::Script, adopt("a")]);
+        assert_eq!(plan.script(), [ChangeId::Script]);
+        // Alternatives exclude each other; the missing script stays locked on.
+        let ticked = plan.toggle(&plan.all(), &adopt("a"), true);
+        assert_eq!(ticked, [ChangeId::Script, adopt("a"), own("b")]);
+        assert_eq!(plan.toggle(&ticked, &ChangeId::Default, true), [ChangeId::Script, ChangeId::Default, own("b")]);
+        assert!(plan.locked(&ChangeId::Script, &ticked));
+        assert_eq!(plan.toggle(&ticked, &ChangeId::Script, false), ticked);
+        assert!(!plan.locked(&ChangeId::Script, &[ChangeId::Script]));
+
+        // Once everything is done, nothing is pending.
+        let report = apply(home.path(), &plan, &plan.all());
+        assert_eq!(report.failed(), 0);
+        assert!(super::plan(home.path()).changes.is_empty());
+    }
+
+    #[test]
+    fn apply_changes_only_the_lines_it_lists_and_leaves_inheriting_instances_alone() {
+        let own_cfg = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\r\nname=Own\r\n";
+        let inherits = "[General]\nOverrideCommands=false\nWrapperCommand=gamemoderun\nname=Inherits\n";
+        let home = home(GLOBAL, &[("own", own_cfg), ("inherits", inherits)]);
+        let wrapper = home.path().join(".local/bin/prism-sandbox");
+        let command = command(&home);
+
+        let plan = plan(home.path());
+        let report = apply(home.path(), &plan, &plan.all());
 
         assert_eq!(fs::read_to_string(&wrapper).unwrap(), WRAPPER);
         assert_eq!(fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(read(&home, "prismlauncher.cfg"), GLOBAL.replacen("mangohud --dlsym", command, 1));
+        assert_eq!(read(&home, "prismlauncher.cfg"), GLOBAL.replacen("mangohud --dlsym", &command, 1));
         assert_eq!(
             read(&home, "instances/own/instance.cfg"),
-            own.replacen("WrapperCommand=", &format!("WrapperCommand={command}"), 1)
+            own_cfg.replacen("WrapperCommand=", &format!("WrapperCommand={command}"), 1)
         );
         // Not overriding: Prism's command applies, so the file is left alone.
         assert_eq!(read(&home, "instances/inherits/instance.cfg"), inherits);
         assert!(
             !home.path().join(".local/share/PrismLauncher/instances/inherits/instance.cfg.prism-sandbox.bak").exists()
         );
-        assert_eq!(
-            steps.iter().map(|step| step.outcome).collect::<Vec<_>>(),
-            [Outcome::Changed, Outcome::Changed, Outcome::Changed, Outcome::Inherits]
-        );
+        assert_eq!((report.changed(), report.failed(), report.untouched), (3, 0, 1));
         let status = Prism::read(home.path());
-        assert!(!status.needs_apply());
         assert_eq!(status.instances.iter().map(|i| i.guard.clone()).collect::<Vec<_>>(), [Guard::Global, Guard::Own]);
     }
 
     #[test]
+    fn giving_one_instance_its_own_command_copies_the_global_hooks_and_undo_restores_all_four_lines() {
+        let before = "[General]\nname=A\nOverrideCommands=false\nWrapperCommand=old stale value\n";
+        let home = home(GLOBAL, &[("a", before), ("b", "[General]\nname=B\n")]);
+        let command = command(&home);
+        let plan = plan(home.path());
+        let change = plan.get(&adopt("a")).unwrap();
+        assert_eq!(change.copied, [(PRE, "\"echo \\\"hi\\\", there\"".to_owned())]);
+        assert!(change.effect.contains("Later edits"));
+
+        let report = apply(home.path(), &plan, &plan.for_instance("a"));
+        let after = read(&home, "instances/a/instance.cfg");
+        assert_eq!(
+            after,
+            format!(
+                "[General]\nname=A\nOverrideCommands=true\nWrapperCommand={command}\n\
+                 PreLaunchCommand=\"echo \\\"hi\\\", there\"\n"
+            )
+        );
+        // Prism reads the copied command as it read the global one.
+        assert_eq!(value(&after, PRE), value(GLOBAL, PRE));
+        // Only this instance changed; the other one and Prism's default stay.
+        assert_eq!(read(&home, "prismlauncher.cfg"), GLOBAL);
+        assert_eq!(read(&home, "instances/b/instance.cfg"), "[General]\nname=B\n");
+        let status = Prism::read(home.path());
+        assert_eq!(status.instances[0].guard, Guard::Own);
+        assert!(matches!(status.instances[1].guard, Guard::Exposed(_)));
+
+        let undone = undo(&report);
+        assert_eq!(undone.failed(), 0);
+        assert_eq!(read(&home, "instances/a/instance.cfg"), before);
+    }
+
+    #[test]
+    fn undo_puts_back_the_exact_old_lines_and_skips_files_edited_since() {
+        let quoted = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\"mangohud, --dlsym\"\r\nname=Q\r\n";
+        let home = home(GLOBAL, &[("q", quoted)]);
+        let plan = plan(home.path());
+        let report = apply(home.path(), &plan, &plan.all());
+        assert_eq!(report.undo.len(), 2);
+
+        // The user edits Prism's file after the run: undo must not clobber it.
+        let edited = "[General]\nWrapperCommand=something else\n";
+        fs::write(home.path().join(".local/share/PrismLauncher/prismlauncher.cfg"), edited).unwrap();
+
+        let undone = undo(&report);
+        assert_eq!((undone.changed(), undone.failed()), (1, 1));
+        assert_eq!(undone.rows[0].outcome, Outcome::Failed);
+        assert_eq!(read(&home, "instances/q/instance.cfg"), quoted);
+        assert_eq!(read(&home, "prismlauncher.cfg"), edited);
+    }
+
+    #[test]
+    fn flags_in_a_command_become_a_move_into_the_settings_file() {
+        let flagged = "[General]\nname=F\nOverrideCommands=true\nWrapperCommand=WRAPPER --keep-saves --audio\n";
+        let home = home("[General]\nWrapperCommand=WRAPPER --online\n", &[("f", flagged), ("g", "name=G\n")]);
+        let command = command(&home);
+        for file in ["prismlauncher.cfg", "instances/f/instance.cfg"] {
+            let path = home.path().join(".local/share/PrismLauncher").join(file);
+            fs::write(&path, fs::read_to_string(&path).unwrap().replace("WRAPPER", &command)).unwrap();
+        }
+        let plan = plan(home.path());
+        let flags = ChangeId::MoveFlags("f".into());
+        assert_eq!(ids(&plan), [ChangeId::Script, ChangeId::Default, flags.clone()]);
+        assert_eq!(
+            plan.moves(&plan.all()),
+            [("g".into(), Options::new(false, true, false)), ("f".into(), Options::new(true, false, true))]
+        );
+        apply(home.path(), &plan, &[flags]);
+        assert_eq!(read(&home, "instances/f/instance.cfg"), flagged.replace("WRAPPER --keep-saves --audio", &command));
+    }
+
+    #[test]
     fn apply_twice_changes_nothing_and_keeps_the_first_backup() {
-        let own = "OverrideCommands=true\nWrapperCommand=mangohud\n";
-        let home = home(GLOBAL, &[("own", own)]);
-        run(&home).unwrap();
-        let after = (read(&home, "prismlauncher.cfg"), read(&home, "instances/own/instance.cfg"));
+        let own_cfg = "OverrideCommands=true\nWrapperCommand=mangohud\n";
+        let home = home(GLOBAL, &[("own", own_cfg)]);
+        let plan = plan(home.path());
+        apply(home.path(), &plan, &plan.all());
+        assert!(super::plan(home.path()).changes.is_empty());
 
-        let steps = run(&home).unwrap();
-        assert!(steps.iter().all(|step| step.outcome == Outcome::Unchanged), "{steps:?}");
-        assert_eq!((read(&home, "prismlauncher.cfg"), read(&home, "instances/own/instance.cfg")), after);
-
-        // A later change by the user gets fixed again, but the backup still holds the original.
+        // A later change by the user is planned again, but the backup still holds the original.
         fs::write(
             home.path().join(".local/share/PrismLauncher/prismlauncher.cfg"),
             "[General]\nWrapperCommand=other\n",
         )
         .unwrap();
-        run(&home).unwrap();
+        let again = super::plan(home.path());
+        assert_eq!(ids(&again), [ChangeId::Default]);
+        apply(home.path(), &again, &again.all());
         assert_eq!(read(&home, "prismlauncher.cfg.prism-sandbox.bak"), GLOBAL);
-        assert_eq!(read(&home, "instances/own/instance.cfg.prism-sandbox.bak"), own);
+        assert_eq!(read(&home, "instances/own/instance.cfg.prism-sandbox.bak"), own_cfg);
     }
 
     #[test]
-    fn apply_refuses_a_path_that_needs_quoting_and_a_running_prism() {
+    fn changes_are_refused_for_a_path_that_needs_quoting_and_while_prism_runs() {
         let spaced = tempfile::Builder::new().prefix("my home").tempdir().unwrap();
         let root = spaced.path().join(".local/share/PrismLauncher");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("prismlauncher.cfg"), GLOBAL).unwrap();
-        assert!(apply(spaced.path(), &spaced.path().join("proc")).unwrap_err().detail.contains("quote"));
-        assert_eq!(fs::read_to_string(root.join("prismlauncher.cfg")).unwrap(), GLOBAL);
-        assert!(!spaced.path().join(".local/bin").exists());
+        assert!(
+            matches!(blocked(spaced.path(), &spaced.path().join("proc")), Some(Blocked::Path(why)) if why.contains("quote"))
+        );
+        assert!(plan(spaced.path()).changes.is_empty());
 
         let home = home(GLOBAL, &[]);
+        assert_eq!(blocked(home.path(), &home.path().join("proc")), None);
         fs::create_dir(home.path().join("proc/4242")).unwrap();
         fs::write(home.path().join("proc/4242/comm"), "prismlauncher\n").unwrap();
-        assert_eq!(run(&home).unwrap_err().title, "Close Prism Launcher first");
-        assert_eq!(read(&home, "prismlauncher.cfg"), GLOBAL);
-        assert!(!home.path().join(".local/bin").exists());
+        assert_eq!(blocked(home.path(), &home.path().join("proc")), Some(Blocked::Running));
     }
 
     #[test]
@@ -501,6 +943,7 @@ mod tests {
         assert_eq!(with_value("name=A", KEY, "/w").unwrap(), "name=A\nWrapperCommand=/w\n");
         assert_eq!(with_value("[UI]\nx=1\n", KEY, "/w").unwrap(), "[General]\nWrapperCommand=/w\n[UI]\nx=1\n");
         assert_eq!(with_value("[General]\nWrapperCommand=\"/w\"\n", KEY, "/w"), None);
+        assert_eq!(with_line("[General]\nA=1\nB=2\n", "A", None), "[General]\nB=2\n");
     }
 
     #[test]
