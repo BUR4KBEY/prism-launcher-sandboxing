@@ -2,7 +2,7 @@
 """Prism Launcher wrapper for Arch Linux x86-64.
 
 Default: no network, no audio, no existing worlds, and every game write except
-options.txt is discarded on exit. Use it as Prism's "Wrapper command".
+settings is discarded on exit. Use it as Prism's "Wrapper command".
 """
 
 import argparse
@@ -178,18 +178,68 @@ def directory(path):
     return str(path)
 
 
-def settings_file(path):
-    # Bound writable into the game, so it must exist first. A link could point
-    # the bind at any file the user can write, such as ~/.bashrc, and a modpack
-    # archive can carry one, so only a plain file with no other names is accepted.
+# Settings the game may keep. Each holds data the game or a mod reads, never
+# code that Java or Prism loads: a mod can break its own instance through
+# them, not reach the rest of the computer. mods/, kubejs/ and the like stay
+# disposable because the first launch of a new version runs without the sandbox.
+KEPT_FILES = {'options.txt', 'optionsof.txt', 'optionsshaders.txt', 'servers.dat'}
+
+
+def is_setting(relative):
+    parts = relative.parts
+    if len(parts) == 1:
+        return parts[0] in KEPT_FILES
+    return parts[0] == 'config' or len(parts) == 2 and parts[0] == 'shaderpacks' and parts[1].endswith('.txt')
+
+
+def keep_settings(upper, game):
+    # The overlay's upper layer holds every file the game wrote. Copy the
+    # settings among them back to the instance. A mod controls the upper layer
+    # and Prism's import controls the instance, so neither side's links are
+    # followed: the game could otherwise read or write any file the user owns.
+    # os.walk does not enter linked folders. Links and deleted files, which
+    # show up as character devices, are not regular files and are skipped.
+    for root, _, files in os.walk(upper):
+        for name in files:
+            source = Path(root, name)
+            relative = source.relative_to(upper)
+            if not is_setting(relative) or not stat.S_ISREG(os.lstat(source).st_mode):
+                continue
+            try:
+                copy_setting(source, game, relative)
+            except OSError as error:
+                print(f'Game setting {relative} was not saved: {error}', file=sys.stderr)
+
+
+def copy_setting(source, game, relative):
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    folder = os.open(game, flags | os.O_DIRECTORY)
     try:
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
-    except FileExistsError:
-        pass
-    info = os.lstat(path)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise SystemExit(f'Expected a plain file, not a link: {path}')
-    return str(path)
+        with open(source, 'rb', opener=lambda path, _: os.open(path, flags)) as stream:
+            mode = os.fstat(stream.fileno()).st_mode
+            # A linked folder in the instance fails here with ELOOP or ENOTDIR.
+            for part in relative.parts[:-1]:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=folder)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=folder)
+                os.close(folder)
+                folder = child
+            # A new file renamed into place replaces a link instead of writing through it.
+            temporary = f'.{relative.name}.prism-sandbox'
+            write = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                            mode & 0o666, dir_fd=folder)
+            try:
+                with os.fdopen(write, 'wb') as target:
+                    while chunk := stream.read(1 << 20):
+                        target.write(chunk)
+                os.replace(temporary, relative.name, src_dir_fd=folder, dst_dir_fd=folder)
+            except BaseException:
+                os.unlink(temporary, dir_fd=folder)
+                raise
+    finally:
+        os.close(folder)
 
 
 def base_sandbox():
@@ -320,7 +370,6 @@ def main():
     for key, value in instance_options(instance.name).items():
         setattr(args, key, getattr(args, key) or value)
     directory(game)
-    options = settings_file(game / 'options.txt')
     saves = game / 'saves'
     if args.keep_saves or saves.is_symlink():
         directory(saves)
@@ -335,27 +384,33 @@ def main():
     for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
         if path.parent != instance or path.exists():
             cmd.extend(['--ro-bind', directory(path), str(path)])
-    # Game writes go to a tmpfs. options.txt, the game's own settings, always
-    # persists. It holds key:value pairs the game reads, nothing it runs. The
-    # saves directory is the only optional exception.
-    cmd.extend(['--overlay-src', str(game), '--tmp-overlay', str(game), '--bind', options, options])
-    if args.keep_saves:
-        cmd.extend(['--bind', str(saves), str(saves)])
-    else:
-        cmd.extend(['--tmpfs', str(saves)])
+    # Game writes go to a private folder in /tmp, and only the settings among
+    # them are copied back. The saves directory is the only optional exception.
+    # Saves and backups cover parts of that layer, so it is mounted before them.
+    # The self-check gets its own layer: the kernel can still hold the last one
+    # busy just after its sandbox exits.
+    writes = tempfile.TemporaryDirectory(prefix='prism-game-')
+
+    def layer(name):
+        upper, work = Path(writes.name, name, 'upper'), Path(writes.name, name, 'work')
+        upper.mkdir(parents=True)
+        work.mkdir()
+        return upper, ['--overlay-src', str(game), '--overlay', str(upper), str(work), str(game)]
+
+    mounts = ['--bind', str(saves), str(saves)] if args.keep_saves else ['--tmpfs', str(saves)]
     backups = game / 'backups'
     if backups.exists() or backups.is_symlink():
-        cmd.extend(['--tmpfs', directory(backups)])
+        mounts.extend(['--tmpfs', directory(backups)])
     if args.audio:
-        cmd.extend(['--ro-bind', str(runtime / 'pulse/native'), '/run/game/pulse/native',
-                    '--setenv', 'PULSE_SERVER', 'unix:/run/game/pulse/native',
-                    '--setenv', 'ALSOFT_DRIVERS', 'pulse'])
+        mounts.extend(['--ro-bind', str(runtime / 'pulse/native'), '/run/game/pulse/native',
+                       '--setenv', 'PULSE_SERVER', 'unix:/run/game/pulse/native',
+                       '--setenv', 'ALSOFT_DRIVERS', 'pulse'])
     if args.online:
-        cmd.extend(['--share-net', '--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf'])
+        mounts.extend(['--share-net', '--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf'])
 
     # Only the display server sees the Wayland socket. It runs in its own
     # sandbox with a private /tmp, so it cannot touch the desktop's X11 sockets.
-    with tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
+    with writes, tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
         display = base + ['--ro-bind', str(wayland), '/run/game/wayland', '--setenv', 'WAYLAND_DISPLAY', 'wayland',
                           '--bind', sockets, '/tmp/.X11-unix', '--', '/usr/bin/Xwayland',
                           '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-fullscreen', *display_geometry()]
@@ -370,14 +425,17 @@ def main():
                 focus = subprocess.Popen(base + ['--bind', sockets, '/tmp/.X11-unix', '--setenv', 'DISPLAY', f':{number}',
                                                  '--', '/usr/bin/python3', '-I', '-c', FOCUS_HELPER],
                                          stdin=subprocess.DEVNULL, cwd='/')
-                cmd.extend(['--ro-bind', f'{sockets}/X{number}', '/tmp/.X11-unix/X99', '--setenv', 'DISPLAY', ':99'])
+                mounts.extend(['--ro-bind', f'{sockets}/X{number}', '/tmp/.X11-unix/X99', '--setenv', 'DISPLAY', ':99'])
                 if args.online:
                     isolate_abstract_sockets()
-                self_check(cmd, java.parent.parent, args)
-                code = run_sandboxed(cmd + ['--'] + args.command).returncode
+                self_check(cmd + layer('check')[1] + mounts, java.parent.parent, args)
+                upper, game_layer = layer('game')
+                code = run_sandboxed(cmd + game_layer + mounts + ['--'] + args.command).returncode
                 if code == 128 + signal.SIGSYS:
                     print('🚨 SANDBOX CIRCUIT BREAKER: the game made a forbidden system call and was killed. '
                           'Do not run this pack again until you know which mod did it.', file=sys.stderr)
+                else:
+                    keep_settings(upper, game)
                 return code
             finally:
                 if focus:

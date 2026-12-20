@@ -60,6 +60,15 @@ assert (game / 'saves/old').exists() == bool(int(keep))
 assert not (game / 'docs/input').stat().st_size
 (game / 'config/new').touch()
 (game / 'options.txt').write_text('fullscreen:true\\n')
+(game / 'servers.dat').write_bytes(b'servers')
+(game / 'shaderpacks').mkdir()
+(game / 'shaderpacks/pack.zip.txt').write_text('shader options')
+(game / 'config/sub').mkdir()
+(game / 'config/sub/setting.toml').write_text('setting')
+# Links to host files must not be followed when settings are copied back.
+os.symlink(Path.home() / 'Documents/input', game / 'config/leak')
+# Deleting a setting is not copied back, so the host keeps config/input.
+(game / 'config/input').unlink()
 assert Path('/run/game/pulse/native').is_socket() == bool(int(audio))
 if int(audio):
     subprocess.run(['/usr/bin/pactl', 'info'], stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -134,8 +143,12 @@ def run(keep, online, audio, tcp_port, abstract):
             return files
 
         expected = snapshot()
-        # The wrapper creates options.txt and the game's settings persist in every mode.
-        expected[(game / 'options.txt').relative_to(home)] = b'fullscreen:true\n'
+        # Game and mod settings persist in every mode. mods/change and the
+        # truncated docs/input do not.
+        for path, content in (('options.txt', b'fullscreen:true\n'), ('servers.dat', b'servers'),
+                              ('shaderpacks/pack.zip.txt', b'shader options'), ('config/new', b''),
+                              ('config/sub/setting.toml', b'setting')):
+            expected[(game / path).relative_to(home)] = content
         if keep:
             expected[(game / 'saves/new').relative_to(home)] = b'saved'
         env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(game), SECRET_PROBE='marker')
@@ -150,6 +163,7 @@ def run(keep, online, audio, tcp_port, abstract):
             print(result.stderr, file=sys.stderr)
             raise SystemExit(1)
         assert snapshot() == expected, 'unexpected host file creation, deletion or modification'
+        assert 'was not saved' not in result.stderr, result.stderr
         print('    host files unchanged except game settings and explicitly retained saves')
 
 
