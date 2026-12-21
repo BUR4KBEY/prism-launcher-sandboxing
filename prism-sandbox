@@ -6,6 +6,7 @@ settings is discarded on exit. Use it as Prism's "Wrapper command".
 """
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
 import json
@@ -18,6 +19,89 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+# Advanced access is deliberately a closed vocabulary. These names map to
+# concrete grants below; configuration never contributes Bubblewrap arguments.
+ALLOW_KEYS = frozenset({
+    'home', 'ssh', 'browsers', 'instances', 'accounts', 'wayland', 'input',
+    'session_bus', 'environment', 'gpu_cards', 'devices', 'abstract_sockets',
+    'userns', 'no_seccomp', 'no_self_check', 'write_game', 'backups',
+    'write_runtime', 'host_tmp', 'host_pid', 'host_ipc', 'host_uts',
+    'host_cgroup',
+})
+FLAGS = {'keep_saves', 'online', 'audio'}
+HOST_NAMESPACES = ('pid', 'ipc', 'uts', 'cgroup')
+FORBIDDEN_ROOTS = {'dev', 'proc', 'sys', 'run', 'etc', 'usr', 'bin', 'sbin', 'lib', 'lib64'}
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate setting or instance')
+    return obj
+
+
+def validate_policy(entry, prism):
+    if not isinstance(entry, dict) or not FLAGS <= entry.keys() <= FLAGS | {'allow', 'mounts'}:
+        raise ValueError('unexpected or missing sandbox setting')
+    if any(type(entry[key]) is not bool for key in FLAGS):
+        raise ValueError('standard sandbox settings must be boolean')
+    allow = entry.get('allow', [])
+    if type(allow) is not list or any(type(key) is not str or key not in ALLOW_KEYS for key in allow):
+        raise ValueError('allow must contain only known access keys')
+    if len(set(allow)) != len(allow):
+        raise ValueError('duplicate access key')
+    mounts = entry.get('mounts', [])
+    if type(mounts) is not list:
+        raise ValueError('mounts must be a list')
+    paths = []
+    for mount in mounts:
+        if (not isinstance(mount, dict) or mount.keys() != {'path', 'writable'}
+                or type(mount['writable']) is not bool):
+            raise ValueError('each mount needs a path and a boolean writable')
+        raw = mount['path']
+        if (type(raw) is not str or not raw.startswith('/')
+                or any(c < ' ' or '\x7f' <= c <= '\x9f' or '\ud800' <= c <= '\udfff' for c in raw)
+                or any(part in ('', '.', '..') for part in raw.split('/')[1:])):
+            raise ValueError('expected an absolute mount path without traversal or control characters')
+        path = Path(raw)
+        if (path.parts[1] in FORBIDDEN_ROOTS or path.is_relative_to(prism) or prism.is_relative_to(path)
+                or any(path.is_relative_to(other) or other.is_relative_to(path) for other in paths)):
+            raise ValueError(f'forbidden or overlapping mount: {path}')
+        paths.append(path)
+
+
+@contextmanager
+def mount_fds(grants):
+    with ExitStack() as stack:
+        fds = []
+        try:
+            for path in grants:
+                fd = open_mount(Path(path))
+                stack.callback(os.close, fd)
+                fds.append(fd)
+        except (OSError, ValueError) as error:
+            raise SystemExit(f'Cannot grant sandbox access: {error}')
+        yield fds
+
+
+def open_mount(path):
+    # Walk from / without following links. bwrap verifies that the bind source
+    # still matches this descriptor, even if another process replaces a parent.
+    fd = os.open('/', os.O_PATH)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise ValueError(f'expected a real file or directory: {path}')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
 
 # x86-64 syscall numbers. A game never makes these calls, so the kernel kills it
 # on the first one: they debug other processes, change mounts, load kernel code
@@ -51,24 +135,28 @@ def seccomp_program():
     return b''.join(program + [op(ret, 0x7FFF0000)])  # SECCOMP_RET_ALLOW
 
 
-def run_sandboxed(cmd, **kwargs):
+def run_sandboxed(cmd, allow, fds, **kwargs):
+    if 'no_seccomp' in allow:
+        return subprocess.run(cmd, pass_fds=fds, cwd='/', **kwargs)
     # bwrap reads the filter from a file descriptor and applies it just before exec.
     read, write = os.pipe()
     with os.fdopen(write, 'wb') as stream:
         stream.write(seccomp_program())
     try:
-        return subprocess.run([cmd[0], '--seccomp', str(read), *cmd[1:]], pass_fds=(read,), cwd='/', **kwargs)
+        return subprocess.run([cmd[0], '--seccomp', str(read), *cmd[1:]], pass_fds=(read, *fds), cwd='/', **kwargs)
     finally:
         os.close(read)
 
 
 # Runs in the exact game sandbox before Java. Any failure stops the launch.
 SELF_CHECK = r'''
-import ctypes, os, signal, socket, sys
+import ctypes, json, os, signal, socket, sys
 from pathlib import Path
 
 online, audio, keep = (flag == '1' for flag in sys.argv[1:4])
-java, host_ns = Path(sys.argv[4]), dict(arg.split('=', 1) for arg in sys.argv[5:])
+java = Path(sys.argv[4])
+allow, grants = json.loads(sys.argv[5])
+host_ns = dict(arg.split('=', 1) for arg in sys.argv[6:])
 kill_call, deny_call = 101, 298  # ptrace, perf_event_open
 game, home = Path.cwd(), Path.home()
 instance, prism = game.parent, home / '.local/share/PrismLauncher'
@@ -79,21 +167,36 @@ def expect(ok, problem):
         failures.append(problem)
 
 def only(folder, names):
-    extra = sorted(set(os.listdir(folder)) - set(names))
+    folder = Path(folder)
+    if any(folder.is_relative_to(path) for path in grants):
+        return
+    names = set(names)
+    for path in map(Path, grants):
+        if folder in path.parents:
+            names.add(path.relative_to(folder).parts[0])
+    extra = sorted(set(os.listdir(folder)) - names)
     expect(not extra, f'{folder} shows {extra}')
 
 only('/', {'usr', 'etc', 'sys', 'proc', 'dev', 'tmp', 'run', 'bin', 'sbin', 'lib', 'lib64', home.parts[1]})
 only('/run', {'game'})
-only('/run/game', {'pulse'} if audio else ())
+only('/run/game', {name for name, enabled in (('pulse', audio), ('wayland', 'wayland' in allow),
+                                              ('bus', 'session_bus' in allow)) if enabled})
 only('/tmp/.X11-unix', {'X99'})
 for folder, names in ((home, {'.local'}), (home / '.local', {'share'}), (home / '.local/share', {'PrismLauncher'}),
                       (prism, {'java', 'libraries', 'assets', 'instances'}), (prism / 'java', {java.name}),
                       (prism / 'instances', {instance.name}), (instance, {'minecraft', 'natives', 'libraries'})):
     only(folder, names)
-for path in ('/dev/input', '/dev/uinput', '/dev/snd', '/dev/video0', '/dev/disk'):
-    expect(not os.path.lexists(path), f'{path} is visible')
+if 'devices' not in allow:
+    for path in ('/dev/input', '/dev/uinput', '/dev/snd', '/dev/video0', '/dev/disk'):
+        if path != '/dev/input' or 'input' not in allow:
+            expect(not os.path.lexists(path), f'{path} is visible')
+    if 'gpu_cards' not in allow:
+        expect(not any(Path('/dev/dri').glob('card*')), 'GPU card nodes are visible')
 for path in (java, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries', Path('/usr')):
-    expect(not path.exists() or os.statvfs(path).f_flag & os.ST_RDONLY, f'{path} is writable')
+    if path == Path('/usr') or 'write_runtime' not in allow:
+        expect(not path.exists() or os.statvfs(path).f_flag & os.ST_RDONLY, f'{path} is writable')
+for path, writable in grants.items():
+    expect(bool(os.statvfs(path).f_flag & os.ST_RDONLY) != writable, f'wrong mount permissions: {path}')
 
 mounts = {}
 for line in open('/proc/self/mountinfo'):
@@ -102,16 +205,24 @@ for line in open('/proc/self/mountinfo'):
     for escaped, char in (('\\040', ' '), ('\\011', '\t'), ('\\012', '\n'), ('\\134', '\\')):
         point = point.replace(escaped, char)
     mounts[point] = source.split()[0]
-expect(mounts.get(str(game)) == 'overlay', 'game writes are not discarded')
+if 'write_game' not in allow:
+    expect(mounts.get(str(game)) == 'overlay', 'game writes are not discarded')
 expect((mounts.get(str(game / 'saves')) == 'tmpfs') != keep, 'saves are not in the expected mode')
-expect(not (game / 'backups').exists() or mounts.get(str(game / 'backups')) == 'tmpfs', 'backups are visible')
-expect(mounts.get('/tmp') == 'tmpfs', '/tmp is not private')
+if 'backups' not in allow:
+    expect(not (game / 'backups').exists() or mounts.get(str(game / 'backups')) == 'tmpfs', 'backups are visible')
+if 'host_tmp' not in allow and '/tmp' not in grants:
+    expect(mounts.get('/tmp') == 'tmpfs', '/tmp is not private')
 
 allowed = {'HOME', 'PATH', 'PWD', 'LANG', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'DISPLAY', 'PRISM_SANDBOX_MODE', 'DRI_PRIME',
            '__NV_PRIME_RENDER_OFFLOAD', '__GLX_VENDOR_LIBRARY_NAME', '__VK_LAYER_NV_optimus'}
 if audio:
     allowed |= {'PULSE_SERVER', 'ALSOFT_DRIVERS'}
-expect(set(os.environ) <= allowed, f'unexpected environment variables {sorted(set(os.environ) - allowed)}')
+if 'wayland' in allow:
+    allowed.add('WAYLAND_DISPLAY')
+if 'session_bus' in allow:
+    allowed.add('DBUS_SESSION_BUS_ADDRESS')
+if 'environment' not in allow:
+    expect(set(os.environ) <= allowed, f'unexpected environment variables {sorted(set(os.environ) - allowed)}')
 expect(os.environ.get('DISPLAY') == ':99', 'DISPLAY is not the private X server')
 expect(Path('/run/game/pulse/native').is_socket() == audio, 'audio socket does not match --audio')
 if not online:
@@ -121,18 +232,20 @@ for name, value in host_ns.items():
 
 status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
 expect(status['NoNewPrivs'].strip() == '1', 'no_new_privs is off')
-expect(status['Seccomp'].strip() == '2', 'the system call filter is off')
 expect(int(status['CapEff'], 16) == int(status['CapPrm'], 16) == 0, 'the game has capabilities')
 libc = ctypes.CDLL(None, use_errno=True)
-expect(libc.unshare(0x10000000) == -1, 'the game can create user namespaces')  # CLONE_NEWUSER
-expect(libc.syscall(deny_call, None, 0, -1, -1, 0) == -1 and ctypes.get_errno() == 1, 'perf_event_open is allowed')
-child = os.fork()
-if not child:
-    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: no core dump for the expected kill
-    libc.syscall(kill_call, 0, 0, 0, 0)  # PTRACE_TRACEME, harmless if it ran
-    os._exit(0)
-_, result = os.waitpid(child, 0)
-expect(os.WIFSIGNALED(result) and os.WTERMSIG(result) == signal.SIGSYS, 'ptrace does not stop the game')
+if 'userns' not in allow:
+    expect(libc.unshare(0x10000000) == -1, 'the game can create user namespaces')  # CLONE_NEWUSER
+if 'no_seccomp' not in allow:
+    expect(status['Seccomp'].strip() == '2', 'the system call filter is off')
+    expect(libc.syscall(deny_call, None, 0, -1, -1, 0) == -1 and ctypes.get_errno() == 1, 'perf_event_open is allowed')
+    child = os.fork()
+    if not child:
+        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: no core dump for the expected kill
+        libc.syscall(kill_call, 0, 0, 0, 0)  # PTRACE_TRACEME, harmless if it ran
+        os._exit(0)
+    _, result = os.waitpid(child, 0)
+    expect(os.WIFSIGNALED(result) and os.WTERMSIG(result) == signal.SIGSYS, 'ptrace does not stop the game')
 
 for problem in failures:
     print('  -', problem, file=sys.stderr)
@@ -140,12 +253,15 @@ sys.exit(1 if failures else 0)
 '''
 
 
-def self_check(cmd, java_home, args):
-    namespaces = ['user', 'mnt', 'pid', 'ipc', 'uts', 'cgroup'] + ([] if args.online else ['net'])
+def self_check(cmd, java_home, args, allow, grants, fds):
+    namespaces = ['user', 'mnt'] + [ns for ns in HOST_NAMESPACES if 'host_' + ns not in allow]
+    if not args.online:
+        namespaces.append('net')
     check = cmd + ['--', sys.executable, '-I', '-c', SELF_CHECK,
                    *('1' if flag else '0' for flag in (args.online, args.audio, args.keep_saves)), str(java_home),
+                   json.dumps((sorted(allow), grants)),
                    *(f'{name}={os.readlink(f"/proc/self/ns/{name}")}' for name in namespaces)]
-    result = run_sandboxed(check, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    result = run_sandboxed(check, allow, fds, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise SystemExit('🚨 Sandbox self-check failed, the game was not started:\n'
                          + (result.stderr.rstrip() or f'exit {result.returncode}'))
@@ -242,12 +358,30 @@ def copy_setting(source, game, relative):
         os.close(folder)
 
 
-def base_sandbox():
+def base_sandbox(allow=(), online=False):
     home = Path.home()
-    cmd = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
-           '--assert-userns-disabled', '--new-session', '--die-with-parent', '--clearenv',
-           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/run/game',
-           '--chmod', '0700', '/run/game', '--dir', str(home)]
+    cmd = ['/usr/bin/bwrap']
+    if any('host_' + ns in allow for ns in HOST_NAMESPACES):
+        if not online:
+            cmd.append('--unshare-net')
+        cmd.extend('--unshare-' + ns for ns in HOST_NAMESPACES if 'host_' + ns not in allow)
+    else:
+        cmd.append('--unshare-all')
+        if online:
+            cmd.append('--share-net')
+    cmd.append('--unshare-user')
+    if 'userns' not in allow:
+        cmd.extend(['--disable-userns', '--assert-userns-disabled'])
+    cmd.extend(['--new-session', '--die-with-parent'])
+    if 'environment' not in allow:
+        cmd.extend(['--clearenv',])
+    cmd.extend(['--proc', '/proc', '--dir', '/run/game', '--chmod', '0700', '/run/game'])
+    if 'host_tmp' in allow:
+        # Read the host's temporary files, but let Java write to a disposable layer.
+        cmd.extend(['--overlay-src', '/tmp', '--tmp-overlay', '/tmp'])
+    else:
+        cmd.extend(['--tmpfs', '/tmp'])
+    cmd.extend(['--dir', str(home)])
     env = {'HOME': str(home), 'PATH': '/usr/bin', 'LANG': 'C.UTF-8', 'XDG_RUNTIME_DIR': '/run/game'}
     for key in ('DRI_PRIME', '__NV_PRIME_RENDER_OFFLOAD', '__GLX_VENDOR_LIBRARY_NAME', '__VK_LAYER_NV_optimus'):
         if key in os.environ:
@@ -264,9 +398,17 @@ def base_sandbox():
             cmd.extend(['--ro-bind', path, path])
     for name, target in (('bin', 'usr/bin'), ('sbin', 'usr/bin'), ('lib', 'usr/lib'), ('lib64', 'usr/lib')):
         cmd.extend(['--symlink', target, '/' + name])
-    # Render nodes only. The card nodes can change display modes.
-    for device in [*Path('/dev/dri').glob('renderD*'), Path('/dev/nvidiactl'), Path('/dev/nvidia0'),
-                   Path('/dev/nvidia-modeset'), Path('/dev/nvidia-uvm'), Path('/dev/nvidia-uvm-tools')]:
+    if 'devices' in allow:
+        return cmd + ['--dev-bind', '/dev', '/dev']
+    cmd.extend(['--dev', '/dev'])
+    if 'input' in allow and Path('/dev/input').is_dir():
+        cmd.extend(['--dev-bind', '/dev/input', '/dev/input'])
+    # Render nodes by default. The card nodes can change display modes.
+    devices = [*Path('/dev/dri').glob('renderD*'), Path('/dev/nvidiactl'), Path('/dev/nvidia0'),
+               Path('/dev/nvidia-modeset'), Path('/dev/nvidia-uvm'), Path('/dev/nvidia-uvm-tools')]
+    if 'gpu_cards' in allow:
+        devices.extend(Path('/dev/dri').glob('card*'))
+    for device in devices:
         if device.is_char_device():
             cmd.extend(['--dev-bind', str(device), str(device)])
     return cmd
@@ -333,17 +475,48 @@ def instance_options(name):
     config_home = os.environ.get('XDG_CONFIG_HOME', '')
     config = (Path(config_home) if os.path.isabs(config_home) else Path.home() / '.config') / 'prism-sandbox/instances.json'
     try:
-        data = json.loads(config.read_text())
+        raw = config.read_text()
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as error:
         raise SystemExit(f'Cannot read sandbox settings {config}: {error}')
-    keys = {'keep_saves', 'online', 'audio'}
-    if not isinstance(data, dict) or not all(
-            isinstance(entry, dict) and set(entry) == keys and all(type(value) is bool for value in entry.values())
-            for entry in data.values()):
-        raise SystemExit(f'Invalid sandbox settings in {config}. Fix it in prism-sandbox-gui or delete it.')
-    return data.get(name, {})
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(data, dict):
+            raise ValueError('expected an object keyed by instance name')
+        prism = Path.home() / '.local/share/PrismLauncher'
+        for entry in data.values():
+            validate_policy(entry, prism)
+        # A detached drive belonging to another instance must not block this one.
+        selected = data.get(name, {})
+        for mount in selected.get('mounts', []):
+            os.close(open_mount(Path(mount['path'])))
+        return selected
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'Invalid sandbox settings in {config}: {error}')
+
+
+def file_grants(allow, prism, instance, mounts):
+    home = Path.home()
+    paths = []
+    if 'home' in allow:
+        paths.append(home)
+    else:
+        if 'ssh' in allow:
+            paths.append(home / '.ssh')
+        if 'browsers' in allow:
+            paths.extend(home / name for name in ('.mozilla', '.config/mozilla', '.config/chromium',
+                                                  '.config/google-chrome', '.config/BraveSoftware',
+                                                  '.config/vivaldi', '.config/microsoft-edge'))
+        if 'accounts' in allow:
+            paths.append(prism / 'accounts.json')
+        if 'instances' in allow:
+            paths.extend(path for path in instance.parent.iterdir()
+                         if path != instance and not path.is_symlink() and path.is_dir())
+    # Explicit mounts take precedence over any implied read-only grant.
+    grants = {str(path): False for path in paths if path.exists() or path.is_symlink()}
+    grants.update((mount['path'], mount['writable']) for mount in mounts)
+    return dict(sorted(grants.items()))
 
 
 def main():
@@ -367,8 +540,10 @@ def main():
     if java.parent.parent.parent != prism / 'java' or java.parts[-2:] != ('bin', 'java'):
         parser.error('Expected a Prism-managed Java runtime')
     # Command-line flags and the settings file can only add access, never remove it.
-    for key, value in instance_options(instance.name).items():
-        setattr(args, key, getattr(args, key) or value)
+    policy = instance_options(instance.name)
+    for key in FLAGS:
+        setattr(args, key, getattr(args, key) or policy.get(key, False))
+    allow = set(policy.get('allow', ()))
     directory(game)
     saves = game / 'saves'
     if args.keep_saves or saves.is_symlink():
@@ -376,22 +551,20 @@ def main():
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
     wayland = runtime / os.environ['WAYLAND_DISPLAY']
 
+    grants = file_grants(allow, prism, instance, policy.get('mounts', ()))
+    # The display server and focus helper never inherit game grants.
     base = base_sandbox()
     mode = '+'.join(name for name, enabled in (
         ('keep-saves', args.keep_saves), ('online', args.online), ('audio', args.audio)) if enabled)
-    cmd = base + ['--chdir', str(game), '--setenv', 'PRISM_SANDBOX_MODE', mode or 'default']
-    # Prism sends paths over stdin too, so keep their original absolute names.
-    for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
-        if path.parent != instance or path.exists():
-            cmd.extend(['--ro-bind', directory(path), str(path)])
-    # Game writes go to a private folder in /tmp, and only the settings among
-    # them are copied back. The saves directory is the only optional exception.
-    # Saves and backups cover parts of that layer, so it is mounted before them.
-    # The self-check gets its own layer: the kernel can still hold the last one
-    # busy just after its sandbox exits.
-    writes = tempfile.TemporaryDirectory(prefix='prism-game-')
+    cmd = base_sandbox(allow, args.online) if allow or args.online else base.copy()
+    cmd.extend(['--chdir', str(game), '--setenv', 'PRISM_SANDBOX_MODE', mode or 'default'])
+    # Keep both overlay layers outside the guest's view, even when /tmp is shared.
+    shared_tmp = 'host_tmp' in allow or '/tmp' in grants
+    writes = tempfile.TemporaryDirectory(dir=runtime if shared_tmp else '/tmp', prefix='prism-game-')
 
     def layer(name):
+        if 'write_game' in allow:
+            return None, ['--bind', str(game), str(game)]
         upper, work = Path(writes.name, name, 'upper'), Path(writes.name, name, 'work')
         upper.mkdir(parents=True)
         work.mkdir()
@@ -399,18 +572,33 @@ def main():
 
     mounts = ['--bind', str(saves), str(saves)] if args.keep_saves else ['--tmpfs', str(saves)]
     backups = game / 'backups'
-    if backups.exists() or backups.is_symlink():
-        mounts.extend(['--tmpfs', directory(backups)])
+    has_backups = backups.exists() or backups.is_symlink()
+    if has_backups:
+        directory(backups)
+    if 'backups' not in allow and (has_backups or 'write_game' in allow):
+        mounts.extend(['--tmpfs', str(backups)])
+    if 'wayland' in allow:
+        mounts.extend(['--ro-bind', str(wayland), '/run/game/wayland', '--setenv', 'WAYLAND_DISPLAY', 'wayland'])
+    if 'session_bus' in allow:
+        mounts.extend(['--ro-bind', str(runtime / 'bus'), '/run/game/bus',
+                       '--setenv', 'DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/game/bus'])
+    if shared_tmp or '/tmp/.X11-unix' in grants:
+        mounts.extend(['--tmpfs', '/tmp/.X11-unix'])
     if args.audio:
         mounts.extend(['--ro-bind', str(runtime / 'pulse/native'), '/run/game/pulse/native',
                        '--setenv', 'PULSE_SERVER', 'unix:/run/game/pulse/native',
                        '--setenv', 'ALSOFT_DRIVERS', 'pulse'])
     if args.online:
-        mounts.extend(['--share-net', '--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf'])
+        mounts.extend(['--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf'])
 
-    # Only the display server sees the Wayland socket. It runs in its own
-    # sandbox with a private /tmp, so it cannot touch the desktop's X11 sockets.
-    with writes, tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
+    # The display server always has a private /tmp, even with host_tmp enabled.
+    with writes, mount_fds(grants) as fds, tempfile.TemporaryDirectory(dir=runtime, prefix='prism-x11-') as sockets:
+        for (path, writable), fd in zip(grants.items(), fds):
+            cmd.extend(['--bind-fd' if writable else '--ro-bind-fd', str(fd), path])
+        # Bind runtime files after home so a read-only home cannot hide writable grants.
+        for path in (java.parent.parent, prism / 'libraries', prism / 'assets', instance / 'natives', instance / 'libraries'):
+            if path.parent != instance or path.exists():
+                cmd.extend(['--bind' if 'write_runtime' in allow else '--ro-bind', directory(path), str(path)])
         display = base + ['--ro-bind', str(wayland), '/run/game/wayland', '--setenv', 'WAYLAND_DISPLAY', 'wayland',
                           '--bind', sockets, '/tmp/.X11-unix', '--', '/usr/bin/Xwayland',
                           '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-fullscreen', *display_geometry()]
@@ -426,15 +614,16 @@ def main():
                                                  '--', '/usr/bin/python3', '-I', '-c', FOCUS_HELPER],
                                          stdin=subprocess.DEVNULL, cwd='/')
                 mounts.extend(['--ro-bind', f'{sockets}/X{number}', '/tmp/.X11-unix/X99', '--setenv', 'DISPLAY', ':99'])
-                if args.online:
+                if args.online and 'abstract_sockets' not in allow:
                     isolate_abstract_sockets()
-                self_check(cmd + layer('check')[1] + mounts, java.parent.parent, args)
+                if 'no_self_check' not in allow:
+                    self_check(cmd + layer('check')[1] + mounts, java.parent.parent, args, allow, grants, fds)
                 upper, game_layer = layer('game')
-                code = run_sandboxed(cmd + game_layer + mounts + ['--'] + args.command).returncode
-                if code == 128 + signal.SIGSYS:
+                code = run_sandboxed(cmd + game_layer + mounts + ['--'] + args.command, allow, fds).returncode
+                if code == 128 + signal.SIGSYS and 'no_seccomp' not in allow:
                     print('🚨 SANDBOX CIRCUIT BREAKER: the game made a forbidden system call and was killed. '
                           'Do not run this pack again until you know which mod did it.', file=sys.stderr)
-                else:
+                elif upper is not None:
                     keep_settings(upper, game)
                 return code
             finally:
