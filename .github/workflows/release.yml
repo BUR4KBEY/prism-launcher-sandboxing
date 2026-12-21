@@ -33,26 +33,34 @@ jobs:
           if-no-files-found: error
 
   app:
+    needs: mod
     if: github.event.created && !github.event.deleted
     # ubuntu-slim cannot run job containers, and makepkg needs Arch.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container: archlinux:base-devel
     steps:
-      - run: pacman -Syu --noconfirm --needed git rust bubblewrap xorg-xwayland python wayland libxkbcommon vulkan-icd-loader
+      - run: pacman -Syu --noconfirm --needed git rust bubblewrap xorg-xwayland python wayland libxkbcommon vulkan-icd-loader xdg-utils
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandboxcheck
+          path: sandbox-check-mod/build/libs
       - name: Build, test and package
         run: |
           useradd -m builder
           chown -R builder "$GITHUB_WORKSPACE"
           cd packaging/arch
           sudo -u builder makepkg --noconfirm
+          bsdtar -xOf prism-sandbox-*.pkg.tar.zst usr/share/prism-sandbox/SHA256SUMS > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: arch-package
-          path: packaging/arch/prism-sandbox-*.pkg.tar.zst
+          path: |
+            packaging/arch/prism-sandbox-*.pkg.tar.zst
+            packaging/arch/SHA256SUMS
           if-no-files-found: error
 
   publish:
@@ -61,12 +69,21 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - uses: sigstore/cosign-installer@v3
+      - name: Attest release hashes in the public Sigstore log
+        run: |
+          sha256sum prism-sandbox-*.pkg.tar.zst >> SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg commit "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
+            '{repository:$repo, commit:$commit, tag:$tag}' > release.json
+          cosign attest-blob --yes --type custom --predicate release.json --bundle SHA256SUMS.sigstore.json SHA256SUMS
       - name: Publish the tested mod and Arch package
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- "$TAG" sandboxcheck.jar prism-sandbox-*.pkg.tar.zst
+        run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- "$TAG" sandboxcheck.jar prism-sandbox-*.pkg.tar.zst SHA256SUMS SHA256SUMS.sigstore.json

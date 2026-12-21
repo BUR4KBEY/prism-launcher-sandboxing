@@ -1,15 +1,16 @@
 # Builds the checkout this file lives in: the repository is private, so there
 # is no source tarball to download. Run `makepkg -si` from this directory.
 pkgname=prism-sandbox
-pkgver=0.4.0 # keep in step with prism-sandbox-gui/Cargo.toml
+pkgver=0.5.0 # keep in step with prism-sandbox-gui/Cargo.toml
 pkgrel=1
 pkgdesc='Bubblewrap sandbox for Prism Launcher, with a settings app'
 arch=('x86_64')
 url='https://github.com/BUR4KBEY/prism-launcher-sandboxing'
 license=('MIT' 'OFL-1.1' 'ISC') # the project, bundled fonts, bundled icons
-depends=('bubblewrap' 'xorg-xwayland' 'python' 'gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader')
+depends=('bubblewrap' 'xorg-xwayland' 'python' 'gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'xdg-utils')
 makedepends=('cargo')
-options=('!debug')
+# makepkg stripping the executable after package() would invalidate its digest.
+options=('!debug' '!strip')
 
 _app() {
   cd "$startdir/../../prism-sandbox-gui"
@@ -29,6 +30,10 @@ check() {
 package() {
   _app
   install -Dm755 "$CARGO_TARGET_DIR/release/prism-sandbox-gui" "$pkgdir/usr/bin/prism-sandbox-gui"
+  local data="$pkgdir/usr/share/$pkgname"
+  install -Dm644 "$startdir/../../sandbox-check-mod/build/libs/sandboxcheck.jar" "$data/sandboxcheck.jar"
+  (cd "$pkgdir/usr/bin" && sha256sum prism-sandbox-gui) > "$data/SHA256SUMS"
+  (cd "$data" && sha256sum sandboxcheck.jar) >> "$data/SHA256SUMS"
   install -Dm644 "$startdir/prism-sandbox.desktop" "$pkgdir/usr/share/applications/prism-sandbox.desktop"
   install -Dm644 "$startdir/prism-sandbox.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/prism-sandbox.svg"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" ../LICENSE fonts/*-OFL.txt fonts/Lucide-LICENSE.txt
