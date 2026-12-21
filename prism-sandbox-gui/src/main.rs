@@ -1,7 +1,10 @@
 //! Per-instance sandbox settings for prism-sandbox. The wrapper reads the same
 //! file on every launch, keyed by the instance's folder name.
 
+mod cli;
+mod integrity;
 mod landscape;
+mod policy;
 mod prism;
 mod theme;
 mod view;
@@ -19,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use prism::{Blocked, ChangeId, Instance, Plan, Prism, Report};
 
-// The wrapper accepts exactly these keys with boolean values and refuses to
-// launch on anything else.
+use policy::{GRANTS, Mount, Policy};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
@@ -82,16 +85,14 @@ const PRESETS: [(&str, Options); 3] = [
     ("Multiplayer", Options::new(true, true, true)),
 ];
 
-/// Never reachable, whatever the switches say.
-const ALWAYS_SEALED: [&str; 7] = [
-    "Home folder",
-    "SSH keys",
-    "Browser profiles",
-    "Other instances",
-    "Screen capture",
-    "Input devices",
-    "Session bus",
-];
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Section {
+    #[default]
+    Access,
+    Profiles,
+    Mounts,
+    Danger,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Filter {
@@ -109,6 +110,22 @@ const SEARCH: &str = "search";
 #[derive(Clone, Debug, PartialEq)]
 enum Message {
     Inspect(String),
+    Back,
+    Section(Section),
+    Shift(bool),
+    ProfileName(String),
+    SaveProfile,
+    AskDelete(String),
+    DeleteProfile,
+    MountPath(String),
+    AddMount(bool),
+    RemoveMount(String),
+    Grant(&'static str),
+    Plugin,
+    About,
+    OpenLink(&'static str),
+    FocusName,
+    FocusPath,
     Toggle(String, usize),
     Mark(String),
     MarkVisible,
@@ -178,14 +195,15 @@ enum Origin {
     Disable(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Edit {
-    Profile(Options),
+    Profile(Policy),
     Set(usize, bool),
 }
 
 enum Dialog {
-    Details(String),
+    DeleteProfile(String),
+    About,
     Batch,
     Access,
     Quit,
@@ -204,7 +222,7 @@ enum Dialog {
     RemoveUnused,
 }
 
-type Access = BTreeMap<String, Options>;
+type Access = BTreeMap<String, Policy>;
 
 struct App {
     home: PathBuf,
@@ -221,6 +239,16 @@ struct App {
     draft: Access,
     undo_access: Access,
     marked: BTreeSet<String>,
+    anchor: Option<String>,
+    shift: bool,
+    page: Option<String>,
+    section: Section,
+    profiles: Access,
+    profile_name: String,
+    profile_error: Option<String>,
+    mount_path: String,
+    page_error: Option<String>,
+    integrity: integrity::Status,
     save_error: Option<String>,
     /// One-line message about the settings file, such as a reload.
     notice: Option<String>,
@@ -263,6 +291,16 @@ impl App {
             draft: Access::new(),
             undo_access: Access::new(),
             marked: BTreeSet::new(),
+            anchor: None,
+            shift: false,
+            page: None,
+            section: Section::Access,
+            profiles: Access::new(),
+            profile_name: String::new(),
+            profile_error: None,
+            mount_path: String::new(),
+            page_error: None,
+            integrity: integrity::inspect(home, None),
             save_error: None,
             notice: None,
             plan: prism::pending(home, &prism, None),
@@ -281,6 +319,7 @@ impl App {
             exiting: false,
         };
         app.load();
+        app.load_profiles();
         app.blocked = prism::blocked(home, &app.proc);
         app
     }
@@ -289,7 +328,7 @@ impl App {
         let path = self.config_path.display();
         let raw = fs::read(&self.config_path);
         (self.config, self.locked) = match &raw {
-            Ok(raw) => match serde_json::from_slice(raw) {
+            Ok(raw) => match policy::parse(raw, &self.home) {
                 Ok(config) => (config, None),
                 Err(err) => (BTreeMap::new(), Some(format!("{path} is invalid: {err}"))),
             },
@@ -308,25 +347,25 @@ impl App {
     }
 
     /// Writes `config` and returns the text written.
-    fn save(&self, config: &BTreeMap<String, Options>) -> std::io::Result<String> {
-        let dir = self.config_path.parent().expect("config path has a parent");
+    fn save(path: &Path, config: &Access) -> std::io::Result<String> {
+        use std::io::Write;
+        let dir = path.parent().expect("config path has a parent");
         fs::create_dir_all(dir)?;
-        // Write then rename, so the wrapper never reads a half-written file.
-        let temp = dir.join(".instances.json.tmp");
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         let raw = serde_json::to_string_pretty(config)? + "\n";
-        fs::write(&temp, &raw)?;
-        fs::rename(&temp, &self.config_path)?;
+        temp.write_all(raw.as_bytes())?;
+        temp.persist(path)?;
         Ok(raw)
     }
 
     /// Writes `config` if the file is unchanged since it was read. Otherwise
     /// reloads it, says so and returns `Err(None)`. Memory changes only after
     /// a successful write.
-    fn commit(&mut self, config: BTreeMap<String, Options>) -> Result<(), Option<String>> {
+    fn commit(&mut self, config: Access) -> Result<(), Option<String>> {
         if self.reload_if_changed() {
             return Err(None);
         }
-        match self.save(&config) {
+        match Self::save(&self.config_path, &config) {
             Ok(raw) => {
                 (self.config, self.loaded) = (config, Some(raw.into_bytes()));
                 Ok(())
@@ -350,49 +389,55 @@ impl App {
         self.prism.instances.iter().find(|i| i.folder == folder)
     }
 
-    fn settings(&self, folder: &str) -> Options {
-        self.config.get(folder).copied().unwrap_or_default()
+    fn settings(&self, folder: &str) -> Policy {
+        self.config.get(folder).cloned().unwrap_or_default()
     }
 
     /// What the instance really gets: the app's settings plus any flags in its wrapper command.
-    fn granted(&self, instance: &Instance) -> Options {
-        self.settings(&instance.folder).or(instance.flags)
+    fn granted(&self, instance: &Instance) -> Policy {
+        let mut policy = self.settings(&instance.folder);
+        policy.base = policy.base.or(instance.flags);
+        policy
     }
 
     fn editable(&self, i: &Instance) -> bool {
         self.locked.is_none() && matches!(i.guard, prism::Guard::Global | prism::Guard::Own)
     }
 
-    fn proposed(&self, i: &Instance) -> Options {
-        self.draft.get(&i.folder).copied().unwrap_or_else(|| self.settings(&i.folder)).or(i.flags)
+    fn proposed(&self, i: &Instance) -> Policy {
+        let mut policy = self.draft.get(&i.folder).cloned().unwrap_or_else(|| self.settings(&i.folder));
+        policy.base = policy.base.or(i.flags);
+        policy
     }
 
     fn stage(&mut self, folder: &str, edit: Edit) {
         let Some(i) = self.instance(folder).filter(|i| self.editable(i)) else { return };
-        let current = self.draft.get(folder).copied().unwrap_or_else(|| self.settings(folder));
-        let next = match edit {
+        let current = self.draft.get(folder).cloned().unwrap_or_else(|| self.settings(folder));
+        let old = current.base.flags();
+        let mut next = match edit {
             Edit::Profile(profile) => {
-                if profile.or(i.flags) != profile {
+                if profile.base.or(i.flags) != profile.base {
                     return;
                 }
-                // Don't persist a command-only grant in the settings file.
-                let mut flags = profile.flags();
-                for (idx, forced) in i.flags.flags().into_iter().enumerate() {
-                    if forced {
-                        flags[idx] = current.flags()[idx];
-                    }
-                }
-                Options::new(flags[0], flags[1], flags[2])
+                profile
             }
             Edit::Set(idx, on) => {
                 if i.flags.flags()[idx] {
                     return;
                 }
-                let mut flags = current.flags();
+                let mut flags = old;
                 flags[idx] = on;
-                Options::new(flags[0], flags[1], flags[2])
+                Policy { base: Options::new(flags[0], flags[1], flags[2]), ..current }
             }
         };
+        // Never persist a command-only grant as a side effect.
+        let mut flags = next.base.flags();
+        for (idx, forced) in i.flags.flags().into_iter().enumerate() {
+            if forced {
+                flags[idx] = old[idx];
+            }
+        }
+        next.base = Options::new(flags[0], flags[1], flags[2]);
         if next == self.settings(folder) {
             self.draft.remove(folder);
             if self.filter == Filter::Pending {
@@ -405,10 +450,71 @@ impl App {
         self.save_error = None;
     }
 
+    fn check_integrity(&mut self) {
+        self.integrity = integrity::inspect(&self.home, self.page.as_deref());
+    }
+
+    fn clear_selection(&mut self) {
+        self.marked.clear();
+        self.anchor = None;
+    }
+
+    fn mark(&mut self, folder: String) {
+        if !self.instance(&folder).is_some_and(|i| self.editable(i)) {
+            return;
+        }
+        if self.shift
+            && let Some(anchor) = &self.anchor
+        {
+            let visible = self.visible();
+            let index = |name: &str| visible.iter().position(|i| i.folder == name);
+            if let (Some(a), Some(b)) = (index(anchor), index(&folder)) {
+                let range: Vec<_> = visible[a.min(b)..=a.max(b)]
+                    .iter()
+                    .filter(|i| self.editable(i))
+                    .map(|i| i.folder.clone())
+                    .collect();
+                self.marked.extend(range);
+                return;
+            }
+        }
+        self.anchor = if self.marked.remove(&folder) {
+            None
+        } else {
+            self.marked.insert(folder.clone());
+            Some(folder)
+        };
+    }
+
+    fn change_exception(&mut self, message: Message) {
+        let Some(folder) = self.page.clone() else { return };
+        let Some(i) = self.instance(&folder) else { return };
+        let mut policy = self.proposed(i);
+        self.page_error = None;
+        match message {
+            Message::Grant(key) => {
+                if !policy.allow.remove(key) {
+                    policy.allow.insert(key.to_owned());
+                }
+            }
+            Message::AddMount(writable) => {
+                policy.mounts.push(Mount { path: self.mount_path.clone(), writable });
+                if let Err(error) = policy.validate(&self.home) {
+                    self.page_error = Some(error);
+                    return;
+                }
+                self.mount_path.clear();
+            }
+            Message::RemoveMount(path) => policy.mounts.retain(|m| m.path != path),
+            _ => return,
+        }
+        self.stage(&folder, Edit::Profile(policy));
+    }
+
     fn clear_edits(&mut self) {
         self.draft.clear();
         self.undo_access.clear();
-        self.marked.clear();
+        self.clear_selection();
         self.save_error = None;
         if matches!(self.dialog, Some(Dialog::Access | Dialog::Batch | Dialog::Quit)) {
             self.close();
@@ -423,14 +529,22 @@ impl App {
         }
         let mut config = self.config.clone();
         let mut previous = Access::new();
-        for (folder, &options) in edits {
+        for (folder, options) in edits {
+            if let Err(error) = options.validate(&self.home) {
+                if undo {
+                    self.notice = Some(error);
+                } else {
+                    self.save_error = Some(error);
+                }
+                return;
+            }
             if !undo {
                 previous.insert(folder.clone(), self.settings(folder));
             }
-            if options == Options::default() {
+            if *options == Policy::default() {
                 config.remove(folder);
             } else {
-                config.insert(folder.clone(), options);
+                config.insert(folder.clone(), options.clone());
             }
         }
         let count = edits.len();
@@ -514,7 +628,7 @@ impl App {
             let mut config = self.config.clone();
             for (folder, flags) in moves {
                 let settings = config.entry(folder).or_default();
-                *settings = settings.or(flags);
+                settings.base = settings.base.or(flags);
             }
             if let Err(error) = self.commit(config) {
                 let error = error.unwrap_or_else(|| self.notice.clone().unwrap_or_default());
@@ -556,8 +670,10 @@ impl App {
         }
         self.search_focus = Some(false);
         // Removing protection or data always starts on Cancel.
-        if matches!(dialog, Dialog::Reset | Dialog::RemoveUnused | Dialog::Quit | Dialog::Access)
-            || matches!(&dialog, Dialog::Review { ticked, .. } if matches!(&ticked[..], [ChangeId::Disable(_)]))
+        if matches!(
+            dialog,
+            Dialog::Reset | Dialog::RemoveUnused | Dialog::Quit | Dialog::Access | Dialog::DeleteProfile(_)
+        ) || matches!(&dialog, Dialog::Review { ticked, .. } if matches!(&ticked[..], [ChangeId::Disable(_)]))
         {
             self.focus = Some(Message::CloseDialog);
         }
@@ -568,9 +684,9 @@ impl App {
         match filter {
             Filter::All => true,
             Filter::Pending => self.draft.contains_key(&instance.folder),
-            Filter::Online => self.editable(instance) && self.granted(instance).online,
-            Filter::Microphone => self.editable(instance) && self.granted(instance).audio,
-            Filter::Temporary => self.editable(instance) && !self.granted(instance).keep_saves,
+            Filter::Online => self.editable(instance) && self.granted(instance).base.online,
+            Filter::Microphone => self.editable(instance) && self.granted(instance).base.audio,
+            Filter::Temporary => self.editable(instance) && !self.granted(instance).base.keep_saves,
             Filter::Exposed => matches!(instance.guard, prism::Guard::Exposed(_)),
         }
     }
@@ -636,14 +752,21 @@ impl App {
                 Key::Character("-") => return self.update(Message::Zoom(-1)),
                 Key::Character("0") => return self.update(Message::Zoom(0)),
                 Key::Character("z")
-                    if self.dialog.is_none() && self.draft.is_empty() && self.focus != Some(Message::FocusSearch) =>
+                    if self.dialog.is_none()
+                        && self.draft.is_empty()
+                        && !matches!(
+                            self.focus,
+                            Some(Message::FocusSearch | Message::FocusName | Message::FocusPath)
+                        ) =>
                 {
                     return self.update(Message::UndoPermission);
                 }
                 Key::Character("s") if self.dialog.is_none() && !self.draft.is_empty() => {
                     return self.update(Message::ReviewAccess);
                 }
-                Key::Character("f") if self.dialog.is_none() && !self.prism.instances.is_empty() => {
+                Key::Character("f")
+                    if self.dialog.is_none() && self.page.is_none() && !self.prism.instances.is_empty() =>
+                {
                     return self.set_focus(Some(Message::FocusSearch));
                 }
                 _ => {}
@@ -672,9 +795,11 @@ impl App {
             Key::Named(Named::Escape) => {
                 if self.dialog.is_some() {
                     self.close();
+                } else if self.page.is_some() {
+                    self.update(Message::Back);
                 } else {
                     self.search.clear();
-                    self.marked.clear();
+                    self.clear_selection();
                     if self.focus == Some(Message::FocusSearch) {
                         self.set_focus(None);
                     }
@@ -690,7 +815,9 @@ impl App {
                     }
                     None => None,
                 };
-                if let Some(target) = target.filter(|target| *target != Message::FocusSearch) {
+                if let Some(target) = target
+                    .filter(|target| !matches!(target, Message::FocusSearch | Message::FocusName | Message::FocusPath))
+                {
                     self.update(target);
                 }
             }
@@ -716,21 +843,27 @@ impl App {
     /// `update` for the runtime: also moves the search box's own focus.
     fn run(&mut self, message: Message) -> Task<Message> {
         let filter = self.filter;
+        let navigate = matches!(message, Message::Section(_) | Message::Inspect(_));
         self.update(message);
         if self.exiting {
             return iced::exit();
         }
-        let scroll =
-            if self.filter != filter || self.search_focus == Some(true) || self.focus == Some(Message::FocusSearch) {
-                operation::snap_to("packs", operation::RelativeOffset::START)
-            } else {
-                Task::none()
-            };
+        let scroll = if navigate && self.page.is_some() {
+            operation::snap_to("details", operation::RelativeOffset::START)
+        } else if self.filter != filter || self.search_focus == Some(true) || self.focus == Some(Message::FocusSearch) {
+            operation::snap_to("packs", operation::RelativeOffset::START)
+        } else {
+            Task::none()
+        };
         let copy = self.copy.take().map_or_else(Task::none, iced::clipboard::write);
         let focus = match self.search_focus.take() {
             Some(true) => operation::focus(Id::new(SEARCH)),
             // Focusing nothing takes focus away from the search box.
-            Some(false) => operation::focus(Id::new("nothing")),
+            Some(false) => operation::focus(Id::new(match self.focus {
+                Some(Message::FocusPath) => "path",
+                Some(Message::FocusName) => "profile",
+                _ => "nothing",
+            })),
             None => Task::none(),
         };
         Task::batch([copy, focus, scroll])
@@ -761,45 +894,105 @@ impl App {
     fn update(&mut self, message: Message) {
         match message {
             Message::Zoom(step) => self.zoom = if step == 0 { 10 } else { (self.zoom + step).clamp(7, 15) },
+            Message::Inspect(folder)
+                if self.shift && self.anchor.is_some() && self.instance(&folder).is_some_and(|i| self.editable(i)) =>
+            {
+                self.mark(folder)
+            }
             Message::Inspect(folder) => {
-                self.open(Dialog::Details(folder));
+                self.page = Some(folder);
+                self.update(Message::Section(Section::Access));
+                self.check_integrity();
+            }
+            Message::Section(section) => {
+                self.set_focus(None);
+                self.section = section;
+                self.page_error = None;
+                self.profile_name.clear();
+                self.mount_path.clear();
+            }
+            Message::Back => {
+                let previous = self.page.take();
+                self.set_focus(previous.map(Message::Inspect));
+                self.check_integrity();
+            }
+            Message::Shift(held) => self.shift = held,
+            Message::ProfileName(name) => {
+                self.profile_name = name;
+                self.focus = Some(Message::FocusName);
+            }
+            Message::MountPath(path) => {
+                self.mount_path = path;
+                self.focus = Some(Message::FocusPath);
+            }
+            Message::FocusName | Message::FocusPath => self.set_focus(Some(message)),
+            Message::SaveProfile => {
+                let name = self.profile_name.trim().to_owned();
+                if let Some(i) = self.page.as_deref().and_then(|f| self.instance(f)) {
+                    self.page_error = self.save_profile(&name, Some(self.proposed(i))).err();
+                    if self.page_error.is_none() {
+                        self.notice = Some(format!("Saved profile “{name}”."));
+                        self.profile_name.clear();
+                    }
+                }
+            }
+            Message::AskDelete(name) => self.open(Dialog::DeleteProfile(name)),
+            Message::DeleteProfile => {
+                if let Some(Dialog::DeleteProfile(name)) = self.dialog.take() {
+                    self.page_error = self.save_profile(&name, None).err();
+                    self.close();
+                }
+            }
+            Message::Grant(_) | Message::AddMount(_) | Message::RemoveMount(_) => self.change_exception(message),
+            Message::Plugin => {
+                if let Some(folder) = &self.page {
+                    self.page_error = integrity::set_plugin(&self.home, folder, !self.integrity.installed).err();
+                    self.check_integrity();
+                }
+            }
+            Message::About => self.open(Dialog::About),
+            Message::OpenLink(url) => {
+                if std::process::Command::new("xdg-open").arg(url).spawn().is_err() {
+                    self.copy = Some(url.to_owned());
+                    self.notice = Some("Could not open a browser. Link copied.".into());
+                }
             }
             Message::Toggle(folder, idx) => {
                 if let Some(i) = self.instance(&folder) {
-                    self.stage(&folder, Edit::Set(idx, !self.proposed(i).flags()[idx]));
+                    self.stage(&folder, Edit::Set(idx, !self.proposed(i).base.flags()[idx]));
                 }
             }
-            Message::Mark(folder) => {
-                if !self.marked.remove(&folder) && self.instance(&folder).is_some_and(|i| self.editable(i)) {
-                    self.marked.insert(folder);
-                }
-            }
+            Message::Mark(folder) => self.mark(folder),
             Message::MarkVisible => {
+                self.anchor = None;
                 if self.marked.is_empty() {
                     self.marked =
                         self.visible().into_iter().filter(|i| self.editable(i)).map(|i| i.folder.clone()).collect();
                 } else {
-                    self.marked.clear();
+                    self.clear_selection();
                 }
             }
             Message::EditMarked if !self.marked.is_empty() => self.open(Dialog::Batch),
-            Message::Stage(edit) => {
-                match &self.dialog {
-                    Some(Dialog::Details(folder)) => self.stage(&folder.clone(), edit),
-                    Some(Dialog::Batch) => {
-                        for folder in std::mem::take(&mut self.marked) {
-                            self.stage(&folder, edit);
-                        }
+            Message::Stage(edit) => match &self.dialog {
+                None => {
+                    if let Some(folder) = self.page.clone() {
+                        self.stage(&folder, edit);
                     }
-                    _ => return,
                 }
-                self.close();
-            }
+                Some(Dialog::Batch) => {
+                    self.anchor = None;
+                    for folder in std::mem::take(&mut self.marked) {
+                        self.stage(&folder, edit.clone());
+                    }
+                    self.close();
+                }
+                _ => return,
+            },
             Message::ReviewAccess if !self.draft.is_empty() => self.open(Dialog::Access),
             Message::ApplyAccess if matches!(self.dialog, Some(Dialog::Access)) => self.save_access(false),
             Message::Discard => {
                 self.draft.clear();
-                self.marked.clear();
+                self.clear_selection();
                 self.save_error = None;
             }
             Message::CloseRequested if !self.draft.is_empty() => self.open(Dialog::Quit),
@@ -809,17 +1002,17 @@ impl App {
             Message::Search(search) => {
                 self.search = search;
                 self.focus = Some(Message::FocusSearch);
-                self.marked.clear();
+                self.clear_selection();
             }
             Message::ClearQuery => {
                 self.search.clear();
-                self.marked.clear();
+                self.clear_selection();
                 self.set_focus(Some(Message::FocusSearch));
             }
             Message::ClearSearch => {
                 self.search.clear();
                 self.filter = Filter::All;
-                self.marked.clear();
+                self.clear_selection();
             }
             Message::Key(key, modifiers, captured) => self.key(key, modifiers, captured),
             Message::FocusSearch => self.set_focus(Some(Message::FocusSearch)),
@@ -829,11 +1022,12 @@ impl App {
                 }
             }
             Message::Filter(filter) => {
+                self.page = None;
                 self.filter = filter;
                 if filter == Filter::Pending {
                     self.search.clear();
                 }
-                self.marked.clear();
+                self.clear_selection();
             }
             Message::Review(origin) => self.review(origin),
             Message::Pick(id, on) => {
@@ -849,7 +1043,11 @@ impl App {
                 }
             }
             Message::CloseDialog => self.close(),
-            Message::Refresh => self.refresh(),
+            Message::Refresh => {
+                self.refresh();
+                self.load_profiles();
+                self.check_integrity();
+            }
             Message::AskReset => self.open(Dialog::Reset),
             Message::Reset => {
                 self.close();
@@ -878,6 +1076,10 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         event::listen_with(|event, status, _| match event {
             iced::Event::Window(window::Event::Focused) => Some(Message::Refresh),
+            iced::Event::Window(window::Event::Unfocused) => Some(Message::Shift(false)),
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Message::Shift(modifiers.shift()))
+            }
             iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
             iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 Some(Message::Key(key, modifiers, status == event::Status::Captured))
@@ -929,6 +1131,14 @@ fn main() -> iced::Result {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
+    let args: Vec<_> = env::args().skip(1).collect();
+    if !args.is_empty() {
+        return if cli::run(App::new(&home, &config_home), args) == std::process::ExitCode::SUCCESS {
+            Ok(())
+        } else {
+            std::process::exit(1)
+        };
+    }
     iced::application(move || App::new(&home, &config_home), App::run, App::view)
         .title("Prism Sandbox")
         .settings(settings())
@@ -1017,15 +1227,73 @@ mod tests {
     }
 
     #[test]
+    fn shift_selects_the_visible_range_in_either_direction_skipping_exposed_packs() {
+        let (root, mut app) = setup(None);
+        for name in ["B", "C", "D", "Outside"] {
+            let dir = prism_file(&root, "instances").join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("instance.cfg"), if name == "C" { "OverrideCommands=true\n" } else { "" }).unwrap();
+        }
+        app.update(Message::Refresh);
+        for (first, last) in [("ATM10", "D"), ("D", "ATM10")] {
+            app.update(Message::Mark(first.into()));
+            app.update(Message::Shift(true));
+            app.update(Message::Inspect(last.into()));
+            assert_eq!(app.marked, BTreeSet::from(["ATM10".into(), "B".into(), "D".into()]));
+            assert_eq!(app.page, None);
+            app.update(Message::Shift(false));
+            app.update(Message::ClearSearch);
+        }
+    }
+
+    #[test]
+    fn a_custom_profile_restores_only_reviewed_grants_and_paths() {
+        let (root, mut app) = setup(None);
+        let path = root.path().join("textures");
+        fs::create_dir(&path).unwrap();
+        click(&mut app, "All the Mods 10");
+        click(&mut app, "Danger zone");
+        app.update(Message::Grant("ssh"));
+        click(&mut app, "Shared paths");
+        app.update(Message::MountPath(path.display().to_string()));
+        click(&mut app, "Add read only");
+        click(&mut app, "Profiles");
+        app.update(Message::ProfileName("Textures".into()));
+        click(&mut app, "Save profile");
+        click(&mut app, "Discard");
+        assert!(!app.config_path.exists());
+        app.update(Message::Refresh);
+        click(&mut app, "Textures");
+        save_review(&mut app);
+        app.load();
+        assert_eq!(app.settings("ATM10").allow, BTreeSet::from(["ssh".into()]));
+        assert_eq!(app.settings("ATM10").mounts, vec![Mount { path: path.display().to_string(), writable: false }]);
+        click(&mut app, "Delete…");
+        click(&mut app, "Delete profile");
+        assert!(app.profiles.is_empty());
+        assert_eq!(app.settings("ATM10").exceptions(), 2);
+    }
+
+    #[test]
     fn profiles_change_all_three_permissions_together() {
         let (_root, mut app) = setup(None);
+        click(&mut app, "All the Mods 10");
         for (name, options) in PRESETS.into_iter().rev() {
-            click(&mut app, "All the Mods 10");
             click(&mut app, name);
             save_review(&mut app);
-            assert_eq!(app.settings("ATM10"), options);
+            assert_eq!(app.settings("ATM10"), Policy::from(options));
         }
         assert_eq!(saved(&app), serde_json::json!({}));
+    }
+
+    #[test]
+    fn conflicting_entries_cannot_silently_expand_access() {
+        let raw = r#"{"ATM10":{"keep_saves":false,"online":false,"audio":false},
+                      "ATM10":{"keep_saves":false,"online":true,"audio":false}}"#;
+        let (_root, mut app) = setup(Some(raw));
+        assert!(app.locked.as_deref().unwrap().contains("Duplicate sandbox policy"));
+        assert!(!try_click(&mut app, "Select all"));
+        assert_eq!(fs::read_to_string(app.config_path).unwrap(), raw);
     }
 
     #[test]
@@ -1084,24 +1352,23 @@ mod tests {
         assert!(!app.exiting && !app.draft.is_empty());
         assert!(narrow(&mut app, "Review access…"));
         assert!(narrow(&mut app, "Save changes"));
-        assert!(app.settings("ATM10").online);
+        assert!(app.settings("ATM10").base.online);
         app.update(Message::CloseRequested);
         assert!(app.exiting);
     }
 
     #[test]
     fn a_failed_save_keeps_the_proposal_for_retry() {
-        let (root, mut app) = setup(Some("{}"));
-        let blocker = root.path().join("prism-sandbox/.instances.json.tmp");
-        fs::create_dir(&blocker).unwrap();
+        let (_root, mut app) = setup(None);
+        let path = std::mem::replace(&mut app.config_path, PathBuf::from("/proc/prism-sandbox/instances.json"));
 
         click(&mut app, "Offline");
         save_review(&mut app);
-        assert_eq!(app.settings("ATM10"), Options::default());
+        assert_eq!(app.settings("ATM10"), Policy::default());
         assert!(app.save_error.is_some());
-        assert_eq!(fs::read_to_string(&app.config_path).unwrap(), "{}");
+        assert!(!path.exists());
 
-        fs::remove_dir(&blocker).unwrap();
+        app.config_path = path;
         click(&mut app, "Try again");
         assert!(app.save_error.is_none());
         assert_eq!(saved(&app), serde_json::json!({"ATM10": {"keep_saves": false, "online": true, "audio": false}}));
@@ -1115,7 +1382,7 @@ mod tests {
         fs::write(&app.config_path, outside).unwrap();
         save_review(&mut app);
         assert_eq!(fs::read_to_string(&app.config_path).unwrap(), outside);
-        assert_eq!(app.settings("ATM10"), Options::new(true, false, false));
+        assert_eq!(app.settings("ATM10").base, Options::new(true, false, false));
         assert!(app.notice.is_some());
 
         // The next change starts from what the file says now.
@@ -1126,7 +1393,7 @@ mod tests {
         // Focus also picks up outside edits.
         fs::write(&app.config_path, "{}").unwrap();
         app.update(Message::Refresh);
-        assert_eq!(app.settings("ATM10"), Options::default());
+        assert_eq!(app.settings("ATM10"), Policy::default());
     }
 
     #[test]
@@ -1402,7 +1669,7 @@ mod tests {
         click(&mut app, "Make 2 changes");
         let pack = app.instance("ATM10").unwrap();
         assert_eq!(pack.guard, prism::Guard::Own);
-        assert_eq!(app.granted(pack), Options::new(false, true, true));
+        assert_eq!(app.granted(pack).base, Options::new(false, true, true));
         assert_eq!(read(&root, "prismlauncher.cfg"), global);
     }
 
@@ -1492,8 +1759,9 @@ mod tests {
         assert!(app.draft.is_empty());
         click(&mut app, "Multiplayer");
         save_review(&mut app);
-        assert!(!app.settings("server").online);
-        assert!(app.granted(app.instance("server").unwrap()).online);
+        assert!(!app.settings("server").base.online);
+        assert!(app.granted(app.instance("server").unwrap()).base.online);
+        click(&mut app, "Back");
         click(&mut app, "All packs");
         click(&mut app, "Offline");
         save_review(&mut app);
@@ -1503,7 +1771,7 @@ mod tests {
         save_review(&mut app);
         assert_eq!(app.visible().len(), 1);
         press(&mut app, Key::Character("z".into()), Modifiers::CTRL);
-        assert!(app.settings("ATM10").online);
+        assert!(app.settings("ATM10").base.online);
     }
 
     #[test]
@@ -1537,8 +1805,8 @@ mod tests {
         click(&mut app, "Show edits");
         assert_eq!(app.visible().len(), 2);
         save_review(&mut app);
-        assert_eq!(app.settings("ATM10"), Options::new(true, true, false));
-        assert_eq!(app.settings("other"), Options::new(false, true, false));
+        assert_eq!(app.settings("ATM10").base, Options::new(true, true, false));
+        assert_eq!(app.settings("other").base, Options::new(false, true, false));
         click(&mut app, "Undo");
         assert_eq!(saved(&app), serde_json::from_str::<serde_json::Value>(config).unwrap());
         assert!(app.undo_access.is_empty());

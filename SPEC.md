@@ -1,10 +1,12 @@
 # Prism Sandbox settings app
 
-The app controls the next game launch. It does not run a pack, inspect mods, or certify a running process. See DESIGN.md for the interface.
+The goal is to protect the computer from malicious Minecraft mods, not to protect the instance. The app controls the next launch. It does not run a pack, judge mod safety or certify a running process. See DESIGN.md for the interface.
 
 ## Find a pack
 
 Read Prism’s `instances` directory and `prismlauncher.cfg` on startup and focus. Sort names naturally. Search names, folders, Minecraft versions and loaders without case sensitivity. Ctrl+F focuses search, Enter inspects the first match, Esc clears the query and selection.
+
+A name opens that instance’s page; Esc returns to the board. Shift-click a checkbox or name to include all editable rows between the last checked pack and the target, in visible order. The board’s On and Protect controls use the same local command reviews as the instance page.
 
 - **All packs** includes unreadable instances. Show which file to check, not a repair that cannot work.
 - **Online**, **Mic access** and **Temporary** filter on saved sandbox access including launch flags, not proposed changes. Counts describe the entire library. An unused permission for a pack outside the sandbox does not qualify it.
@@ -17,7 +19,9 @@ The board offers session zoom from 70% to 150% in 10% steps (Ctrl++ / Ctrl+- / C
 
 ## Choose access
 
-Read `instances.json` under `$XDG_CONFIG_HOME/prism-sandbox` or `~/.config/prism-sandbox`. Keys are instance folder names. Each entry has exactly three booleans: `keep_saves`, `online`, `audio`. Missing entries grant none. Launch flags add access to the stored settings; a switch or profile cannot revoke a flag. Explain where it comes from and offer migration.
+Read `instances.json` under `$XDG_CONFIG_HOME/prism-sandbox` or `~/.config/prism-sandbox`. Keys are instance folder names. Each entry requires `keep_saves`, `online`, `audio` booleans and optionally lists named exceptions (`allow`) and absolute, unlinked file or directory grants (`mounts`, each with `path` and `writable`). Missing entries grant none. Launch flags add access to the stored settings; a switch or profile cannot revoke a flag. Explain where it comes from and offer migration.
+
+Save named snapshots of the proposed policy in adjacent `profiles.json`. Replacing or deleting a profile never changes an instance. Applying one replaces all optional access in the draft, including exceptions. Review every grant, revocation and mount mode. Keep all-false entries when they contain exceptions.
 
 - Locked down grants none. Game and mod settings still persist after normal exit.
 - Singleplayer keeps worlds and enables audio, including microphone access.
@@ -31,6 +35,12 @@ Stage edits by folder, dropping unchanged proposals. Review access (Ctrl+S) incl
 Undo (Ctrl+Z outside search with no draft) restores the last saved batch together. Refresh before saving or undoing. If settings or the pack list and its access details changed externally, invalidate stale proposals, selection and Undo, and notify the user. Preserve removed folders’ settings unless cleanup is confirmed in Details.
 
 Invalid settings block permission and Prism changes. Show the error and offer to copy the path or reset with confirmation. Reset moves the original to a unique timestamped backup. Commands outside the sandbox still run outside it. Unreadable Prism files and unsupported home paths get actionable errors.
+
+## Optional diagnostics
+
+SandboxCheck is an independent opt-in for Minecraft 1.21.1 with NeoForge 21.1.x. The checkbox changes the mods folder immediately, while Prism is closed. Never overwrite unknown files. Warn on app, bundled or selected instance JAR checksum mismatches. About links to source and release attestation; offline checks against installed hashes do not authenticate a publisher.
+
+The headless JSON interface uses folder identifiers. Discover actions and grants with `--help`. Reads and plans never write. Require `--apply` for writes and report failures with nonzero status.
 
 ## Change Prism
 
