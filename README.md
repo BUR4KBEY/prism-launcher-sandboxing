@@ -4,7 +4,9 @@ A Bubblewrap wrapper for Prism Launcher on Arch Linux. It limits what a maliciou
 
 ## What it protects
 
-The game runs in an empty root with only the files it needs:
+**Protect the computer from malicious mods, not the Minecraft instance.**
+These are the defaults with the sandbox enabled and no exceptions. The game
+runs in an empty root with only the files it needs:
 
 - Your home directory, SSH keys, browser profiles, other instances, `accounts.json` and `instance.cfg` do not exist inside the sandbox.
 - `/usr`, Java, assets, libraries and natives are mounted read-only.
@@ -25,7 +27,8 @@ The game runs in an empty root with only the files it needs:
 
 ## Circuit breaker
 
-These work without the test mod:
+These default protections work without the test mod. Danger zone exceptions
+change what the preflight expects and can disable these checks entirely:
 
 - **Self-check before every launch.** The wrapper first starts the exact game sandbox with a small Python check in place of Java. If your home folder, another instance, `/run/user`, an input device, a writable Java or library folder, a leaked environment variable, a shared namespace, network without `--online`, or audio without `--audio` is visible, or if saves, backups, `/tmp` or game writes are not disposable, Java never starts. Prism shows the list of problems. This catches a sandbox that comes up weaker than expected, for example after a Bubblewrap or kernel update or a change to the wrapper.
 - **Kill on forbidden system calls.** The game runs under a seccomp filter. The kernel kills the whole game at once if it calls `ptrace`, `mount` or the newer mount calls, `pivot_root`, `bpf`, `userfaultfd`, `open_by_handle_at`, `pidfd_getfd`, kernel module or `kexec` loading, `reboot`, swap or port I/O calls, or any 32-bit or x32 system call. A game has no reason to make these. Prism then shows `SANDBOX CIRCUIT BREAKER`. Do not run that pack again until you know which mod did it.
@@ -59,18 +62,34 @@ has an Arch package with the settings app. It pulls in `bubblewrap`,
 download it with the GitHub CLI while logged in:
 
 ```sh
-gh release download --repo BUR4KBEY/prism-launcher-sandboxing --pattern 'prism-sandbox-*.pkg.tar.zst'
-sudo pacman -U prism-sandbox-*.pkg.tar.zst
+repo=BUR4KBEY/prism-launcher-sandboxing
+tag=$(gh release view --repo "$repo" --json tagName --jq .tagName)
+gh release download "$tag" --repo "$repo" --pattern 'prism-sandbox-*.pkg.tar.zst' --pattern 'SHA256SUMS*' --pattern sandboxcheck.jar
+cosign verify-blob-attestation --type custom --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS &&
+  grep -v '  prism-sandbox-gui$' SHA256SUMS | sha256sum --check &&
+  sudo pacman -U "$(awk '/\.pkg\.tar\.zst$/ {print $2}' SHA256SUMS)"
 ```
 
-Or build the package from a clone of this repository:
+Use a new empty download directory. Check that both the package and JAR
+report `OK`. Releases through v0.4.0 lack attestations. **About** links to
+the matching release and shows local SHA-256 checks. The app compares its
+executable and bundled mod against the packaged manifest, plus the installed
+JAR when you open an instance. A mismatch may mean a different version or
+tampering. Stop and verify the release independently: replacing the local
+manifest as well as the files can fool local checks.
+
+Or build the package from a clone of this repository with Java 21 and Gradle:
 
 ```sh
+gradle -p sandbox-check-mod build
 cd packaging/arch
 makepkg -si
 ```
 
-The package installs only the app. The wrapper script is built into the app,
+The package includes SandboxCheck but installs it in **no instances** by default.
+The wrapper script is built into the app,
 and the app installs it at `~/.local/bin/prism-sandbox`, so the wrapper
 always matches the app's version.
 
@@ -90,11 +109,14 @@ sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's default
 command. Nothing is written until you press **Make 2 changes**. That is the
 whole setup.
 
-![The settings app with eight instances, one of them not sandboxed](docs/settings-app.png)
+![Compare access and change sandboxing from the board](docs/settings-app.png)
 
 Compare worlds, network and sound access across packs. Click a state to
 propose a change, or click a pack name for details. Search by name, folder,
 Minecraft version or loader. Filters show saved access until you save again.
+Tick a pack, then **Shift-click** another checkbox or name to select the
+visible range. Uneditable rows are skipped. Click **On** to review turning
+sandboxing off for just that pack, or **Protect…** to turn it back on.
 
 **To revoke microphone access across packs:**
 
@@ -118,6 +140,27 @@ still persist. **Singleplayer** keeps worlds and enables sound and microphone
 access. **Multiplayer** also allows network access, including local services.
 Switching off **Keep worlds** doesn’t delete existing worlds. They’re hidden
 until you turn it back on.
+
+Open a pack to tune its **Access**. Under **Profiles**, name and save the
+current choices, including pending changes. Click a saved profile to propose
+it for one pack or a selection. Reuse a name to replace a profile, or
+choose **Delete…** to remove it. Neither changes existing packs.
+**Locked down** clears all optional grants.
+
+- **Shared paths** mounts a host file or folder at the same absolute path
+  in Bubblewrap. Prefer read-only; writable means mods can change or delete
+  files. Use existing, non-overlapping paths without symlinks, outside
+  system directories and the Prism tree. Missing mounts stop the launch.
+- **Danger zone** lets you expose keys, browser data, devices, other packs,
+  desktop services and more, or relax namespace, preflight and syscall
+  restrictions. All are off by default. Broad grants include narrower ones:
+  sharing home exposes SSH keys even if the SSH switch is off. Some grants
+  can effectively defeat isolation. Review the consequences before saving.
+- **Install SandboxCheck** immediately adds or removes `minecraft/mods/sandboxcheck.jar`
+  with Prism closed (Minecraft 1.21.1, NeoForge 21.1.x). It halts the JVM
+  on predefined exposure signals, including some intentional exceptions.
+  It is optional, does not protect the host and cannot prove isolation.
+  Unknown JARs are left alone. Remove it before launching without the sandbox.
 
 A lock means Prism’s launch command grants that permission. Open the pack
 and choose **Move into the app…** to review moving it to the settings file.
@@ -179,6 +222,33 @@ you fix it by hand or reset it (it asks first and keeps the broken file
 beside the new one):
 
 ![The settings app refusing to edit a broken settings file](docs/settings-app-invalid.png)
+
+### Headless use
+
+Run `prism-sandbox-gui --json --help` for commands, keys and grant risks.
+Use **folder IDs**, not display names. Each response is one JSON object
+with `ok`; errors exit nonzero. Inspect `blocked`, `guard`, `installed` and
+any warnings in diagnostics. No display or game process is needed.
+
+```sh
+app=prism-sandbox-gui
+$app --json list
+$app --json diagnose ATM10
+$app --json verify ATM10
+$app --json plan enable ATM10
+$app --json plan set ATM10 audio=false 'allow=[]' 'mounts=[{"path":"/tmp/resource-packs","writable":false}]'
+$app --json plan profile create Quiet keep_saves=true
+$app --json --apply profile create Quiet keep_saves=true
+$app --json plan profile apply Quiet ATM10
+$app --json --apply profile apply Quiet ATM10
+$app --json plan check ATM10 on
+```
+
+`plan` previews without writing; replace it with `--apply` to write.
+`set` replaces only the supplied fields; arrays replace the whole list.
+`setup` reviews library-wide command repairs; `enable` and `disable` target
+one pack. `verify` checks hashes, not a running sandbox. For an isolated
+test, point `HOME` and `XDG_CONFIG_HOME` at a disposable Prism tree.
 
 ### By hand
 
@@ -399,8 +469,11 @@ Bump `version` in `prism-sandbox-gui/Cargo.toml` and `pkgver` in
 `packaging/arch/PKGBUILD` together, then push a new Git tag. The
 [workflow](.github/workflows/release.yml) builds and tests the mod on Java 21,
 and builds, tests and packages the app with `makepkg` in an Arch container. It
-then publishes `sandboxcheck.jar` and the Arch package on a GitHub Release for
-that tag. Nothing else runs on GitHub Actions: pull requests, branch pushes
+then publishes `sandboxcheck.jar`, the Arch package, `SHA256SUMS` and a
+Sigstore attestation for that manifest on the tagged GitHub Release. The
+public transparency log records signing metadata (including the workflow,
+repository and ref); access to release downloads still follows repository
+visibility. Nothing else runs on GitHub Actions: pull requests, branch pushes
 and tag updates build nothing.
 
 ## License
