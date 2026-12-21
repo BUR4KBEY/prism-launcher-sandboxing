@@ -1,4 +1,4 @@
-//! Graphite workspace with lime actions and a stable colour per capability.
+//! Navy workspace with lime actions and a stable colour per capability.
 
 use iced::font::{Family, Weight};
 use iced::widget::{button, checkbox, container, scrollable, text, text_input};
@@ -18,24 +18,24 @@ pub const EXTRABOLD: Font = Font { weight: Weight::ExtraBold, ..REGULAR };
 pub const MONO: Font = Font { family: Family::Name("JetBrains Mono"), weight: Weight::Medium, ..Font::DEFAULT };
 pub const ICONS: Font = Font::with_name("lucide");
 
-pub const INK: Color = color!(0x101214);
-pub const PANEL: Color = color!(0x16191c);
-pub const CARD: Color = color!(0x1c2024);
-pub const RAISED: Color = color!(0x282e33);
-pub const LINE: Color = color!(0x30363b);
-pub const EDGE: Color = color!(0x68747c);
-pub const TEXT: Color = color!(0xf4f6f4);
-pub const SOFT: Color = color!(0xc4cdce);
-pub const MUTED: Color = color!(0x9daaad);
-pub const DISABLED: Color = color!(0x818c91);
-pub const MINT: Color = color!(0x76dfaf);
-pub const AMBER: Color = color!(0xffc377);
-pub const RED: Color = color!(0xff8f86);
-pub const ACCENT: Color = color!(0xc2f57c);
-pub const CAPABILITY: [Color; 3] = [AMBER, color!(0x79d5ff), color!(0xcfadff)];
+pub const INK: Color = color!(0x0c131c);
+pub const PANEL: Color = color!(0x101e2c);
+pub const CARD: Color = color!(0x192839);
+pub const RAISED: Color = color!(0x263c50);
+pub const LINE: Color = color!(0x2a4054);
+pub const EDGE: Color = color!(0x59758e);
+pub const TEXT: Color = color!(0xf5f9ff);
+pub const SOFT: Color = color!(0xc9dbea);
+pub const MUTED: Color = color!(0xa0b7cc);
+pub const DISABLED: Color = color!(0x849bae);
+pub const MINT: Color = color!(0x56efbe);
+pub const AMBER: Color = color!(0xffc265);
+pub const RED: Color = color!(0xff898d);
+pub const ACCENT: Color = color!(0xbafa69);
+pub const CAPABILITY: [Color; 3] = [AMBER, color!(0x60d7ff), color!(0xd4a6ff)];
 
-const TINT_FILL: f32 = 0.12;
-const TINT_EDGE: f32 = 0.35;
+const TINT_FILL: f32 = 0.14;
+const TINT_EDGE: f32 = 0.42;
 
 // §2 Spacing, radius, size.
 pub const S4: f32 = 4.0;
@@ -338,7 +338,7 @@ pub fn cell(color: Color, on: bool, changed: bool) -> impl Fn(&Theme, button::St
     move |_, status| {
         let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let fill = if on {
-            color.scale_alpha(if hot { 0.24 } else { 0.11 })
+            color.scale_alpha(if hot { 0.30 } else { 0.17 })
         } else if hot {
             LINE
         } else {
@@ -351,8 +351,10 @@ pub fn cell(color: Color, on: bool, changed: bool) -> impl Fn(&Theme, button::St
                     ACCENT
                 } else if hot {
                     color
+                } else if on {
+                    color.scale_alpha(0.32)
                 } else {
-                    Color::TRANSPARENT
+                    LINE
                 },
                 R_CONTROL,
             ),
