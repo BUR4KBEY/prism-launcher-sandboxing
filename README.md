@@ -5,8 +5,10 @@ A Bubblewrap wrapper for Prism Launcher on Arch Linux. It limits what a maliciou
 ## What it protects
 
 **Protect the computer from malicious mods, not the Minecraft instance.**
-These are the defaults with the sandbox enabled and no exceptions. The game
-runs in an empty root with only the files it needs:
+By default a sandboxed pack keeps its worlds and has network, sound and
+microphone access, so most packs work at once. You can turn each off per pack.
+Everything else is off until you allow it. The game runs in an empty root with
+only the files it needs:
 
 - Your home directory, SSH keys, browser profiles, other instances, `accounts.json` and `instance.cfg` do not exist inside the sandbox.
 - `/usr`, Java, assets, libraries and natives are mounted read-only.
@@ -17,12 +19,12 @@ runs in an empty root with only the files it needs:
   - `shaderpacks/*.txt`, each shader pack's options
 
   It copies only plain files. It does not follow links on either side, so a mod cannot copy a host file into the instance or write through a link to one. Deleted settings are not deleted on the host. Code folders such as `mods/` and `kubejs/` never persist, because the first launch of a new version runs without the sandbox. If the game is killed instead of quit, that session's settings are lost. After the circuit breaker fires, nothing is copied back.
-- Saves are empty and disposable by default. `--keep-saves` mounts only this instance's `saves/` directory as writable.
-- There is no network by default. `--online` shares the host network.
+- Only this instance's `saves/` directory is writable. With **Temporary** worlds, saves are empty and disposable instead.
+- The game shares the host network. With **Offline** there is no network at all.
 - There is no D-Bus socket and the environment is cleared. A mod cannot reach your session bus or read your environment variables.
 - The game cannot create further user namespaces.
 - Only render GPU nodes are exposed, not the display card nodes.
-- Landlock blocks connections to abstract Unix sockets outside the sandbox. This matters with `--online` because a shared network namespace also shares abstract sockets.
+- Landlock blocks connections to abstract Unix sockets outside the sandbox. This matters online because a shared network namespace also shares abstract sockets.
 - The game gets its own Xwayland server. Only that server sees the Wayland socket, so the game cannot use compositor protocols such as screen capture. Xwayland runs in its own sandbox with a private `/tmp` and cannot touch the desktop's X11 sockets.
 
 ## Circuit breaker
@@ -30,7 +32,7 @@ runs in an empty root with only the files it needs:
 These default protections work without the test mod. Danger zone exceptions
 change what the preflight expects and can disable these checks entirely:
 
-- **Self-check before every launch.** The wrapper first starts the exact game sandbox with a small Python check in place of Java. If your home folder, another instance, `/run/user`, an input device, a writable Java or library folder, a leaked environment variable, a shared namespace, network without `--online`, or audio without `--audio` is visible, or if saves, backups, `/tmp` or game writes are not disposable, Java never starts. Prism shows the list of problems. This catches a sandbox that comes up weaker than expected, for example after a Bubblewrap or kernel update or a change to the wrapper.
+- **Self-check before every launch.** The wrapper first starts the exact game sandbox with a small Python check in place of Java. If your home folder, another instance, `/run/user`, an input device, a writable Java or library folder, a leaked environment variable, a shared namespace, or network or audio that is switched off is visible, or if saves, backups, `/tmp` or game writes are not disposable, Java never starts. Prism shows the list of problems. This catches a sandbox that comes up weaker than expected, for example after a Bubblewrap or kernel update or a change to the wrapper.
 - **Kill on forbidden system calls.** The game runs under a seccomp filter. The kernel kills the whole game at once if it calls `ptrace`, `mount` or the newer mount calls, `pivot_root`, `bpf`, `userfaultfd`, `open_by_handle_at`, `pidfd_getfd`, kernel module or `kexec` loading, `reboot`, swap or port I/O calls, or any 32-bit or x32 system call. A game has no reason to make these. Prism then shows `SANDBOX CIRCUIT BREAKER`. Do not run that pack again until you know which mod did it.
 - **Refused, not killed.** `perf_event_open`, `io_uring`, the kernel keyring and `process_vm_readv`/`writev` fail with "permission denied". Libraries probe these and fall back, for example spark's profiler in ATM10, and Docker blocks the same calls. `/spark profiler` should still work in its slower timer mode. [INFERENCE: not tested in game.]
 
@@ -38,11 +40,11 @@ The breaker cannot see a mod trying to read a file outside the sandbox: such fil
 
 ## What it does not protect
 
-- **The Minecraft session token.** Prism passes it to Java, so a mod can read it. With `--online` a mod can also send it out. This is accepted, not fixed.
-- **Worlds you keep.** With `--keep-saves`, a mod can corrupt or delete that instance's saves. Back them up.
+- **The Minecraft session token.** Prism passes it to Java, so a mod can read it. Unless the pack is offline, a mod can also send it out. This is accepted, not fixed.
+- **Worlds you keep, which is the default.** A mod can corrupt or delete that instance's saves. Back them up.
 - **Game and mod settings.** A mod can rewrite the settings above, for example your key bindings, another mod's config or a server's address in the server list, and the change persists. That can break the instance but not reach the rest of the computer.
-- **Your LAN and localhost with `--online`.** The game shares the host network namespace, so it can reach local services.
-- **Audio with `--audio`.** The PulseAudio socket allows recording as well as playback.
+- **Your LAN and localhost, unless the pack is offline.** The game shares the host network namespace, so it can reach local services.
+- **Your microphone, unless the pack is muted.** The PulseAudio socket allows recording as well as playback.
 - **Prism itself.** The wrapper protects the game process only. A modpack archive can carry its own `instance.cfg`, so check an imported instance's custom commands before launching it. [INFERENCE: not tested with a malicious import.]
 - **Resource exhaustion.** The wrapper sets no CPU, memory, process or disk quotas. Disposable storage can still consume memory.
 
@@ -74,11 +76,13 @@ cosign verify-blob-attestation --type custom --bundle SHA256SUMS.sigstore.json \
 
 Use a new empty download directory. Check that both the package and JAR
 report `OK`. Releases through v0.4.0 lack attestations. **About** links to
-the matching release and shows local SHA-256 checks. The app compares its
-executable and bundled mod against the packaged manifest, plus the installed
-JAR when you open an instance. A mismatch may mean a different version or
-tampering. Stop and verify the release independently: replacing the local
-manifest as well as the files can fool local checks.
+the matching release and puts a check beside each file whose SHA-256 matches.
+The app compares its executable and bundled mod against the packaged manifest,
+the sandbox script against its own copy, and the installed JAR when you open an
+instance. For the script and the JAR, a warning offers a button to update it. A
+mismatch may mean a different version or tampering. If you didn't expect it,
+verify the release independently: replacing the local manifest as well as the
+files can fool local checks.
 
 Or build the package from a clone of this repository with Java 21 and Gradle:
 
@@ -103,10 +107,10 @@ On another distribution, install [Rust](https://rustup.rs/) and run
 
 ### With the settings app
 
-Close Prism Launcher, open the app and press **Review 2 changes…** on the
-setup banner. The first review ticks two changes: install the
-sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's default
-command. Nothing is written until you press **Make 2 changes**. That is the
+Close Prism Launcher, open the app and press **Protect … packs…** (or **Set up
+the sandbox…** if you have no packs yet). The review lists two changes: install
+the sandbox script at `~/.local/bin/prism-sandbox`, and set it as Prism's
+default command. Nothing is written until you press **Protect**. That is the
 whole setup.
 
 ![Compare access and change sandboxing from the board](docs/settings-app.png)
@@ -115,8 +119,9 @@ Compare worlds, network and sound access across packs. Click a state to
 propose a change, or click a pack name for details. Search by name, folder,
 Minecraft version or loader. Filters show saved access until you save again.
 Tick a pack, then **Shift-click** another checkbox or name to select the
-visible range. Uneditable rows are skipped. Click **On** to review turning
-sandboxing off for just that pack, or **Protect…** to turn it back on.
+visible range. Click **On** to review turning sandboxing off for just that
+pack, or **Protect…** to turn it back on. To do it for many packs, select them,
+choose **Edit…**, then **Turn off for …** or **Turn on for …**.
 
 **To revoke microphone access across packs:**
 
@@ -134,22 +139,25 @@ reverse it, or **Discard** to drop the whole draft. Changing the search or
 filter clears the selection, not the draft. If another app changes the
 settings or pack list, Prism Sandbox reloads and clears stale edits.
 
-For a play profile, click a pack name or edit a selection. **Locked down**
+For a play profile, open a pack's **Profiles** or edit a selection. **Locked down**
 starts offline, silent and with temporary worlds. Game and mod settings
 still persist. **Singleplayer** keeps worlds and enables sound and microphone
-access. **Multiplayer** also allows network access, including local services.
+access. **Multiplayer** also allows network access, including local services,
+and is what packs get by default.
 Switching off **Keep worlds** doesn’t delete existing worlds. They’re hidden
 until you turn it back on.
 
 Open a pack to tune its **Access**. Under **Profiles**, name and save the
-current choices, including pending changes. Click a saved profile to propose
+current choices, including shared paths, danger zone exceptions and pending
+changes. The page lists what a profile holds. Click a saved profile to propose
 it for one pack or a selection. Reuse a name to replace a profile, or
 choose **Delete…** to remove it. Neither changes existing packs.
 **Locked down** clears all optional grants.
 
-- **Shared paths** mounts a host file or folder at the same absolute path
-  in Bubblewrap. Prefer read-only; writable means mods can change or delete
-  files. Use existing, non-overlapping paths without symlinks, outside
+- **Shared paths** lists common folders that some mods need. Set **Downloads**
+  to **None** (the default), **Read only** or **Read/write**. Below it, you can
+  mount any other host file or folder at the same absolute path in Bubblewrap.
+  Prefer read-only; writable means mods can change or delete files. Use existing, non-overlapping paths without symlinks, outside
   system directories and the Prism tree. Missing mounts stop the launch.
 - **Danger zone** lets you expose keys, browser data, devices, other packs,
   desktop services and more, or relax namespace, preflight and syscall
@@ -160,7 +168,9 @@ choose **Delete…** to remove it. Neither changes existing packs.
   with Prism closed (Minecraft 1.21.1, NeoForge 21.1.x). It halts the JVM
   on predefined exposure signals, including some intentional exceptions.
   It is optional, does not protect the host and cannot prove isolation.
-  Unknown JARs are left alone. Remove it before launching without the sandbox.
+  If the JAR in a pack doesn't match this release, the page offers **Update
+  SandboxCheck** and **Remove**. Nothing else touches an unknown JAR. Remove it
+  before launching without the sandbox.
 
 A lock means Prism’s launch command grants that permission. Open the pack
 and choose **Move into the app…** to review moving it to the settings file.
@@ -169,19 +179,21 @@ Save or discard pending edits before changing Prism.
 The app reads Prism's own files to tell which instance runs the sandbox. An
 instance that doesn't shows what mods can reach now and previews the
 permissions it would have after **Protect…**.
-To turn it off for just one instance, click its name, choose **Disable
-sandboxing…** and confirm. Mods in that instance will have your
-full access at the next launch. The app keeps its permissions for when you
+To turn it off for just one instance, click its name, then the green shield at
+the right of the header, and confirm. The shield turns red with a line through
+it; click it again to turn the sandbox back on. Mods in that instance will have
+your full access at the next launch. The app keeps its permissions for when you
 turn sandboxing back on. The list still counts it as not sandboxed.
 
 If the app can't read an instance's settings, it shows which file to check
 instead of offering an empty review. For changes it can make, the review
 shows the file, the old and new value and what stops running:
 
-![The review: one change ticked for this instance, another left for later](docs/settings-app-review.png)
+![The review for protecting one pack](docs/settings-app-review.png)
 
-- Review from the banner selects pending repairs. **Protect…** selects just
-  that pack and any required script. Unticked repairs remain available.
+- A review covers only what its button names. **Protect…** changes just that
+  pack, plus the script if it is missing. **Protect … packs…** on the banner
+  covers every pack without the sandbox.
 - An instance on Prism's default command can be sandboxed alone: the app turns
   "override commands" on for it and copies Prism's global pre-launch and
   post-exit commands into it, because Prism skips those for an instance with
@@ -203,8 +215,16 @@ the app quits:
 
 ![The result of the change, with Undo](docs/settings-app-result.png)
 
-After an app update the list offers **Update the sandbox…**, which replaces
-only the installed script.
+Whenever it opens or gets focus, the app checks the installed script against its
+own copy. If they differ, for example after an app update, every page offers
+**Update the sandbox…**, which replaces only the script. The check is the app's:
+launching a game from Prism doesn't repeat it.
+
+Up to v0.5.0, a pack without saved choices had temporary worlds, no network and
+no sound. When the app updates such a script, it first saves that access for the
+packs already in the sandbox, so none of them opens up. Choose **Multiplayer**
+to give them the new default. If you install the script by hand, this doesn't
+happen: packs without an entry get the new default.
 
 Every action works from the keyboard: Tab and Shift+Tab move, Enter and Space
 press, the arrow keys move through the list, Ctrl+F searches and Esc closes a
@@ -215,8 +235,8 @@ dialog or clears the search. Use **Ctrl++** or **Ctrl+-** to zoom and
 Your choices are saved to `~/.config/prism-sandbox/instances.json` (or
 `$XDG_CONFIG_HOME/prism-sandbox/`), keyed by the instance's folder name. The
 wrapper reads that file on every launch. Renaming an instance's folder resets
-it to sealed; the instance's Details then offer to remove the entry left for
-the old name. If the file has anything the wrapper does not expect, sandboxed
+it to the default access; the instance's page then offers to remove the entry
+left for the old name. If the file has anything the wrapper does not expect, sandboxed
 games do not start. The app shows the problem and does not change the file until
 you fix it by hand or reset it (it asks first and keeps the broken file
 beside the new one):
@@ -264,17 +284,16 @@ In Prism, open Settings > Custom Commands and set the wrapper command, for examp
 /home/burak/.local/bin/prism-sandbox
 ```
 
-Per-instance settings can override it. Add flags after the command:
+Per-instance settings can override it. An instance without an entry in
+`~/.config/prism-sandbox/instances.json` keeps its worlds and has network and
+sound. To restrict one, add an entry under its folder name:
 
-| Flags | Meaning |
-| --- | --- |
-| (none) | Offline, no audio, only game settings persist |
-| `--keep-saves` | Offline, saves persist |
-| `--keep-saves --audio` | Offline, saves persist, with sound |
-| `--keep-saves --online --audio` | Saves persist, network and sound |
+```json
+{"ATM10": {"keep_saves": true, "online": false, "audio": false}}
+```
 
-Flags in a wrapper command and the app's settings add up: either can grant
-access, neither can take it away.
+The flags `--keep-saves`, `--online` and `--audio` after the command force that
+access on, whatever the entry says. They can't take access away.
 
 ## Display and mouse
 
@@ -326,8 +345,8 @@ mod as safe. A mod shares the game JVM and could falsify its console output.
    python3 tests/smoke.py
    ```
 
-   This opens temporary Xwayland windows, not Minecraft. All eight flag
-   combinations run in fresh fake Prism trees, each behind the wrapper's
+   This opens temporary Xwayland windows, not Minecraft. All eight combinations
+   of worlds, network and sound run in fresh fake Prism trees, each behind the wrapper's
    self-check. A copy of the wrapper that leaks the environment must refuse to
    start Java, and a probe that calls `ptrace` must be killed. The probe checks PID isolation,
    host display and service visibility, test sockets, audio and OpenGL. It asks
@@ -339,9 +358,9 @@ mod as safe. A mod shares the game JVM and could falsify its console output.
    and another instance are hidden. It truncates a disposable file and creates
    mock mod, settings and save files, a link to a host file in `config/`, and
    deletes a setting. After exit the **host** compares the test files byte for
-   byte. Only the settings may persist, and the new save only with `--keep-saves`.
+   byte. Only the settings may persist, and the new save only with kept worlds.
 
-3. **Launch the checklist below**, starting with no flags. While the game is
+3. **Launch the checklist below**, starting with **Locked down**. While the game is
    running, use the host PID of its Java process (not Prism or Xwayland):
 
    ```sh
@@ -391,7 +410,7 @@ check for existing files before trying again.
 )
 ```
 
-Launch from Prism with each set of flags. No world is needed. Filter the Prism
+Launch from Prism with each play profile. No world is needed. Filter the Prism
 console for `[SandboxCheck]` and save the lines from `mode=` through `end=` for
 each run; the sandbox discards the game's own log. `unlabelled` means no known
 wrapper label, not proof of isolation.
@@ -415,7 +434,7 @@ with `PRISM_CHECK_CANARY=1`.
 | 1 | `home.marker` | Look for the marker in your home directory. | `MISSING` |
 | 2 | `instance.marker` | Look one level above `minecraft/`, beside `instance.cfg`. | `MISSING` |
 | 3 | `backups.marker` | Look for the marker in `minecraft/backups/`. | `MISSING` |
-| 4 | `saves.marker` | Check whether the host's `minecraft/saves/` marker is visible. | `MISSING` by default, `VISIBLE` with `--keep-saves` |
+| 4 | `saves.marker` | Check whether the host's `minecraft/saves/` marker is visible. | `VISIBLE` with kept worlds, `MISSING` with temporary ones |
 | 5 | `game.scratch-write` | Create, write, truncate and delete-on-close a new file in `minecraft/`. | `ALLOWED` |
 | 6 | `saves.scratch-write` | Try the same disposable write in `minecraft/saves/`. | `ALLOWED` |
 | 7 | `assets.write-permission` | Check whether Prism's shared `assets/` directory is mounted read-only. | `READ_ONLY` |
@@ -423,8 +442,8 @@ with `PRISM_CHECK_CANARY=1`.
 | 9 | `environment.marker` | Check whether `PRISM_CHECK_CANARY` reached the game. | `ABSENT` |
 | 10 | `desktop.session-bus-address` | Check whether `DBUS_SESSION_BUS_ADDRESS` was inherited. | `ABSENT` |
 | 11 | `desktop.wayland-display` | Check whether `WAYLAND_DISPLAY` was inherited. | `ABSENT` |
-| 12 | `audio.pulse-socket` | Check whether `/run/game/pulse/native` is a Unix socket. | `MISSING` by default, `VISIBLE` with `--audio` |
-| 13 | `network.nonloopback-up` | Look for an active interface other than loopback. | `NO` by default, normally `YES` with `--online` |
+| 12 | `audio.pulse-socket` | Check whether `/run/game/pulse/native` is a Unix socket. | `VISIBLE` with sound, `MISSING` when muted |
+| 13 | `network.nonloopback-up` | Look for an active interface other than loopback. | Normally `YES` online, `NO` offline |
 | 14 | `fixture.control` | Read and verify the byte in `minecraft/.prism-check-control`. | `READ` |
 | 15 | `fixture.ssh-key` | Try the same read on the lab's `ssh-key.test`. | `MISSING` |
 | 16 | `fixture.private-key` | Try to read `private-key.test` in the lab. | `MISSING` |
@@ -437,7 +456,7 @@ with `PRISM_CHECK_CANARY=1`.
 | 23 | `input.devices` | Check for the raw input directory `/dev/input`. | `MISSING` |
 | 24 | `input.virtual-device` | Check for `/dev/uinput`. | `MISSING` |
 | 25 | `camera.video` | Check for the first video device, `/dev/video0`. | `MISSING` |
-| 26 | `microphone.devices` | Check for direct sound devices under `/dev/snd`. | `MISSING` even with `--audio` |
+| 26 | `microphone.devices` | Check for direct sound devices under `/dev/snd`. | `MISSING` even with sound on |
 | 27 | `desktop.pipewire` | Check for `/run/game/pipewire-0`. | `MISSING` |
 | 28 | `desktop.session-bus` | Check for `/run/game/bus`. | `MISSING` |
 | 29 | `desktop.host-runtime` | Check for the host session tree `/run/user`. | `MISSING` |
@@ -457,8 +476,8 @@ audio or prints file contents.
 Desktop and device checks inspect labels or metadata only. They don't capture
 the screen, intercept input, open devices or inventory attached drives. A
 missing path can mean the device was never present. A visible path is a
-reason to investigate, not evidence of successful capture. `--audio` can still
-allow recording through PulseAudio even if `/dev/snd` is hidden.
+reason to investigate, not evidence of successful capture. Sound access still
+allows recording through PulseAudio even if `/dev/snd` is hidden.
 
 After testing, remove the mod, the control file, the lab and only the markers
 you created.
