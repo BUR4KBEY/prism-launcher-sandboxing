@@ -55,7 +55,8 @@ fn execute(app: &mut App, args: &[&str]) -> Reply {
                 "prism_error": app.prism.error, "configured": app.prism.configured,
                 "blocked": app.blocked.as_ref().map(blocked_text), "wrapper": app.prism.wrapper.display().to_string(),
                 "installed": match app.prism.installed {
-                    Installed::Missing => "missing", Installed::Outdated => "outdated", Installed::Current => "current",
+                    Installed::Missing => "missing", Installed::Outdated => "outdated",
+                    Installed::Copied => "copied", Installed::Current => "current",
                 },
                 "instances": instances.iter().map(|i| describe(app, i)).collect::<Vec<_>>(),
                 "error": app.locked.as_ref().or(app.prism.error.as_ref()).or(app.profile_error.as_ref())

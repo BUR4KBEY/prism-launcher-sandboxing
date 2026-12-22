@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use crate::{Options, STANDARD, integrity};
@@ -61,6 +61,8 @@ pub struct Instance {
 pub enum Installed {
     Missing,
     Outdated,
+    /// This app's version, but not linked to the package, so package updates miss it.
+    Copied,
     Current,
 }
 
@@ -82,11 +84,7 @@ impl Prism {
     pub fn read(home: &Path) -> Self {
         let wrapper = home.join(".local/bin/prism-sandbox");
         let script = fs::read(&wrapper).ok();
-        let installed = match &script {
-            Some(script) if script == WRAPPER.as_bytes() && is_executable(&wrapper) => Installed::Current,
-            Some(_) => Installed::Outdated,
-            None => Installed::Missing,
-        };
+        let installed = installed(&wrapper, script.as_deref(), packaged().as_deref());
         // Scripts up to v0.5.0 gave such instances nothing.
         let old = script.as_ref().is_some_and(|script| !String::from_utf8_lossy(script).contains("DEFAULT_ACCESS"));
         let fallback = if old { Options::default() } else { STANDARD };
@@ -190,6 +188,36 @@ pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
             }
         }
     }
+}
+
+/// The script the package installed with this app. `None` for an app built with cargo.
+fn packaged() -> Option<PathBuf> {
+    integrity::release().ok().map(|dir| dir.join("prism-sandbox")).filter(|script| script.is_file())
+}
+
+fn installed(wrapper: &Path, script: Option<&[u8]>, packaged: Option<&Path>) -> Installed {
+    match script {
+        None => Installed::Missing,
+        Some(script) if script != WRAPPER.as_bytes() || !is_executable(wrapper) => Installed::Outdated,
+        Some(_) if packaged.is_some_and(|to| fs::read_link(wrapper).ok().as_deref() != Some(to)) => Installed::Copied,
+        Some(_) => Installed::Current,
+    }
+}
+
+/// Links the script to the package's, so package updates reach it, or writes
+/// this app's copy if there is no package.
+fn install(wrapper: &Path, packaged: Option<&Path>) -> io::Result<()> {
+    fs::create_dir_all(wrapper.parent().expect("a file path"))?;
+    let Some(packaged) = packaged else {
+        return write_atomic(wrapper, WRAPPER.as_bytes(), 0o755);
+    };
+    let temp = wrapper.with_file_name(".prism-sandbox.link.tmp");
+    match fs::remove_file(&temp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    symlink(packaged, &temp)?;
+    fs::rename(&temp, wrapper)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -469,6 +497,7 @@ pub fn pending(home: &Path, prism: &Prism, disable: Option<&[String]>) -> Plan {
     if disable.is_none() && prism.installed != Installed::Current {
         let (title, old) = match prism.installed {
             Installed::Missing => ("Install the sandbox script", "missing"),
+            Installed::Copied => ("Update the sandbox script", "a copy of this app's version"),
             _ => ("Update the sandbox script", "another version"),
         };
         changes.push(Change {
@@ -476,7 +505,10 @@ pub fn pending(home: &Path, prism: &Prism, disable: Option<&[String]>) -> Plan {
             title: title.to_owned(),
             file: prism.wrapper.clone(),
             old: old.to_owned(),
-            new: "this app's version".to_owned(),
+            new: match packaged() {
+                Some(script) => format!("a link to {}, which package updates replace", script.display()),
+                None => "this app's version".to_owned(),
+            },
             effect: String::new(),
             affects: Vec::new(),
             copied: Vec::new(),
@@ -725,9 +757,7 @@ pub fn apply(home: &Path, plan: &Plan) -> Report {
             _ => change.title.split_once(": ").map_or(change.title.clone(), |(_, name)| name.to_owned()),
         };
         let row = if change.id == ChangeId::Script {
-            match fs::create_dir_all(home.join(".local/bin"))
-                .and_then(|()| write_atomic(&wrapper, WRAPPER.as_bytes(), 0o755))
-            {
+            match install(&wrapper, packaged().as_deref()) {
                 Ok(()) => {
                     Row { outcome: Outcome::Changed, what, detail: format!("{} {}", change.title, wrapper.display()) }
                 }
@@ -852,6 +882,35 @@ mod tests {
         let report = apply(home.path(), &plan.all());
         assert_eq!(report.failed(), 0);
         assert!(super::plan(home.path()).changes.is_empty());
+    }
+
+    #[test]
+    fn a_packaged_script_is_linked_so_package_updates_reach_it() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapper = root.path().join("home/.local/bin/prism-sandbox");
+        let package = root.path().join("package-script");
+        write_atomic(&package, WRAPPER.as_bytes(), 0o755).unwrap();
+        let state = |packaged| installed(&wrapper, fs::read(&wrapper).ok().as_deref(), packaged);
+
+        // A copy from an earlier version is replaced by the link.
+        install(&wrapper, None).unwrap();
+        assert_eq!((state(None), state(Some(&package))), (Installed::Current, Installed::Copied));
+        install(&wrapper, Some(&package)).unwrap();
+        assert_eq!(state(Some(&package)), Installed::Current);
+
+        // An app still open from before the update must not put its old script back.
+        write_atomic(&package, b"next version", 0o755).unwrap();
+        assert_eq!(fs::read(&wrapper).unwrap(), b"next version");
+        assert_eq!(state(Some(&package)), Installed::Outdated);
+        install(&wrapper, Some(&package)).unwrap();
+        assert_eq!(fs::read(&wrapper).unwrap(), b"next version");
+
+        // Uninstalled: nothing runs unsandboxed, and an app without a package writes a copy again.
+        fs::remove_file(&package).unwrap();
+        assert_eq!(state(None), Installed::Missing);
+        install(&wrapper, None).unwrap();
+        assert_eq!(state(None), Installed::Current);
+        assert!(!package.exists());
     }
 
     #[test]
