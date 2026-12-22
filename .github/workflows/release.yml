@@ -1,7 +1,7 @@
 name: Release
 
 # Only a new tag builds anything: it builds and tests the mod and the Arch
-# package, then publishes both on a GitHub Release.
+# package, publishes both on a GitHub Release, then updates the AUR package.
 on:
   push:
     tags: ['**']
@@ -87,3 +87,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- "$TAG" sandboxcheck.jar prism-sandbox-*.pkg.tar.zst SHA256SUMS SHA256SUMS.sigstore.json
+
+  aur:
+    needs: publish
+    # AUR users download the package from the release, which a private repository hides.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: pacman -Syu --noconfirm --needed git openssh
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-package
+          path: built
+      - name: Write the PKGBUILD and build it from the public release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha=$(sha256sum built/prism-sandbox-*.pkg.tar.zst | cut -d ' ' -f 1)
+          useradd -m builder
+          mkdir aur
+          bash packaging/aur/pkgbuild.sh "${TAG#v}" "$sha" > aur/PKGBUILD
+          chown -R builder aur
+          cd aur
+          # The checksum above is of the tested file, so this fails if the download differs.
+          sudo -u builder makepkg --nodeps
+          sudo -u builder makepkg --printsrcinfo > .SRCINFO
+      - name: Push to the AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/key"
+          # Matches the Ed25519 fingerprint published on https://aur.archlinux.org.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git clone ssh://aur@aur.archlinux.org/prism-sandbox-bin.git "$RUNNER_TEMP/aur"
+          cp aur/PKGBUILD aur/.SRCINFO "$RUNNER_TEMP/aur/"
+          cd "$RUNNER_TEMP/aur"
+          git add PKGBUILD .SRCINFO
+          # Nothing to commit when this job is run again.
+          git diff --cached --quiet || git -c user.name=BUR4KBEY -c user.email=BUR4KBEY@users.noreply.github.com commit -m "Update to $TAG"
+          git push origin HEAD:master
