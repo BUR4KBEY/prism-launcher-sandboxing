@@ -72,7 +72,7 @@ Then:
 Launch your packs from Prism as usual. Package updates include the sandbox script. If you used v0.6.0 or earlier, open the app after updating and press **Update the sandbox…** once to turn this on.
 
 > [!NOTE]
-> The first launch of a new Minecraft or loader version fails in the sandbox, because its installer writes to Prism's read-only `libraries/`. Launch that version once **without mods** and without the sandbox, then turn the sandbox on.
+> The first launch of a new NeoForge version for Minecraft 26.1 or later takes a little longer, because its installer runs in a separate sandbox first. Forge and older NeoForge versions cannot be installed this way, and their first launch still fails. Create an empty instance with the same Minecraft and loader versions, disable the wrapper for it and launch it once. Then launch your pack with the wrapper on.
 
 <details>
 <summary><b>Verify the download</b></summary>

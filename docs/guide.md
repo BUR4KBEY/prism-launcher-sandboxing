@@ -224,8 +224,15 @@ A small helper runs next to Xwayland. It gives each new game window the
 keyboard focus, because the game captures the mouse only while its window has
 focus, and it replaces X's default "X" cursor with an arrow.
 
-The first launch of a new Minecraft or loader version fails inside the
-sandbox. NeoForge's installer steps write into Prism's `libraries/`, which the
-sandbox mounts read-only. Run that version's installer once outside the
-sandbox, or launch it once without the wrapper and without mods.
+The first launch of a new NeoForge version needs a patched Minecraft jar in
+Prism's `libraries/`, which the game sandbox mounts read-only. For Minecraft
+26.1 and later the wrapper creates it before the game starts, in a separate
+sandbox without network, mods, instance files or your access settings. If that
+fails, the game does not start and Prism's log shows the installer's output.
+
+Forge and older NeoForge installers have other steps, some of which need
+downloads. The wrapper does not run them and prints a message instead. Create
+an empty instance with the same Minecraft and loader versions, disable the
+wrapper for it and launch it once. Then launch the real pack with the wrapper
+on.
 
