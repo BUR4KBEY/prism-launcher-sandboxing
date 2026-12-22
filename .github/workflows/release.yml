@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 30
     container: archlinux:base-devel
     steps:
-      - run: pacman -Syu --noconfirm --needed git rust bubblewrap xorg-xwayland python wayland libxkbcommon vulkan-icd-loader xdg-utils
+      - run: pacman -Syu --noconfirm --needed git rust bubblewrap xorg-xwayland python wayland libxkbcommon xdg-utils
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
