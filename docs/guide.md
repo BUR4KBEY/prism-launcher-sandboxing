@@ -222,7 +222,9 @@ sees them, but files added from inside the game are discarded.
 
 A small helper runs next to Xwayland. It gives each new game window the
 keyboard focus, because the game captures the mouse only while its window has
-focus, and it replaces X's default "X" cursor with an arrow.
+focus, and it replaces X's default "X" cursor with an arrow. When the game hides
+the cursor, the helper makes Xwayland lock the pointer in place, so it can't
+drift to the screen edge or onto another monitor during play.
 
 The first launch of a new NeoForge version needs a patched Minecraft jar in
 Prism's `libraries/`, which the game sandbox mounts read-only. For Minecraft
