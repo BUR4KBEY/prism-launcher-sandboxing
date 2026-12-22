@@ -138,8 +138,8 @@ fn change(app: &mut App, action: &[&str], apply: bool) -> Reply {
     }
     let mut result = match action {
         ["setup"] => review(app, Origin::All, apply),
-        ["enable", folder] => review(app, Origin::Instance(folder.to_string()), apply),
-        ["disable", folder] => review(app, Origin::Disable(folder.to_string()), apply),
+        ["enable", folder] => review(app, Origin::Protect(vec![folder.to_string()]), apply),
+        ["disable", folder] => review(app, Origin::Disable(vec![folder.to_string()]), apply),
         ["set", folder, fields @ ..] if !fields.is_empty() => {
             let policy = patch(app.granted(find(app, folder)?), fields)?;
             access(app, folder, policy, apply)
@@ -175,10 +175,10 @@ fn change(app: &mut App, action: &[&str], apply: bool) -> Reply {
             let enabled = *state == "on";
             let status = integrity::inspect(&app.home, Some(folder));
             let blocked = app.blocked.as_ref().map(blocked_text);
-            let unavailable = (!status.available).then(|| status.warning.as_ref().unwrap_or(&status.plugin));
-            let error = blocked.as_ref().or(unavailable);
+            let unavailable = (!status.available).then(|| status.refusal());
+            let error = blocked.as_deref().or(unavailable);
             if apply && error.is_none() {
-                integrity::set_plugin(&app.home, folder, enabled)?;
+                integrity::set_plugin(&app.home, folder, enabled, false)?;
             }
             Ok(json!({"folder": folder, "before": status.installed, "after": enabled,
                       "available": status.available, "blocked": blocked, "warning": status.warning, "error": error}))
@@ -218,9 +218,9 @@ fn access(app: &mut App, folder: &str, policy: Policy, apply: bool) -> Reply {
 }
 
 fn review(app: &mut App, origin: Origin, apply: bool) -> Reply {
-    let enabling = matches!(origin, Origin::Instance(_));
+    let enabling = matches!(origin, Origin::Protect(_));
     let folder = match &origin {
-        Origin::Instance(folder) | Origin::Disable(folder) => Some(folder.clone()),
+        Origin::Protect(folders) | Origin::Disable(folders) => folders.first().cloned(),
         _ => None,
     };
     app.review(origin);
@@ -240,12 +240,12 @@ fn review(app: &mut App, origin: Origin, apply: bool) -> Reply {
             app.review(Origin::Script);
         }
     }
-    let Some(Dialog::Review { plan, ticked, .. }) = &app.dialog else {
+    let Some(Dialog::Review { plan, .. }) = &app.dialog else {
         return Ok(json!({"changes": []}));
     };
-    let changes = ticked
+    let changes = plan
+        .changes
         .iter()
-        .filter_map(|id| plan.get(id))
         .map(|c| {
             json!({
                 "folder": c.id.folder(), "title": c.title, "file": c.file, "before": c.old, "after": c.new,

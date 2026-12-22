@@ -7,14 +7,14 @@ use iced::widget::{
 use iced::{Center, Color, Element, Fill, Padding, Shrink, Size, Theme};
 
 use crate::landscape::Landscape;
+use crate::policy::{COMMON, Policy};
 use crate::prism::{Blocked, ChangeId, Guard, Installed, Instance, Outcome, Wrap};
 use crate::theme::{
     self, ACCENT, AMBER, BADGE, CAUTION, ICON, ICON_BADGE, ICON_HEADER, ICON_SMALL, MINT, MUTED, RED, S4, S8, S12, S16,
     S24, S32, SMALL_BADGE, SOFT, body, caption, display, heading, icon, mono, small, strong, title,
 };
 use crate::{
-    App, Dialog, Edit, Filter, GRANTS, Message, Options, Origin, PERMISSIONS, PRESETS, Section, blocked_text,
-    integrity, same,
+    App, Dialog, Edit, Filter, GRANTS, Message, Options, Origin, PERMISSIONS, PRESETS, Section, blocked_text, integrity,
 };
 
 type Style = fn(&Theme, button::Status) -> button::Style;
@@ -103,6 +103,20 @@ fn notice<'a>(color: Color, symbol: char, content: String) -> Element<'a, Messag
     row![icon(symbol, ICON_SMALL, color), small(content).color(SOFT).width(Fill)].spacing(S8).into()
 }
 
+/// One line of About: a check only when the file's SHA-256 is the expected one.
+fn checksum<'a>(ok: bool, line: String) -> Element<'a, Message> {
+    let (symbol, color, state) =
+        if ok { (theme::CHECK, MINT, "SHA-256 matches") } else { (CAUTION, RED, "Not verified") };
+    row![
+        small_badge(color, symbol),
+        column![mono(line).color(SOFT).wrapping(text::Wrapping::WordOrGlyph), small(state).color(color)]
+            .spacing(S4)
+            .width(Fill)
+    ]
+    .spacing(S12)
+    .into()
+}
+
 /// Global setup or a blocking issue, never an instance permission.
 struct Banner {
     color: Color,
@@ -140,7 +154,7 @@ impl App {
             return false;
         };
         self.targets.borrow_mut().push((message.clone(), primary));
-        self.focus.as_ref().is_some_and(|focus| same(message, focus))
+        self.focus.as_ref() == Some(message)
     }
 
     /// Text and buttons side by side when `width` allows, else buttons under the text.
@@ -185,14 +199,21 @@ impl App {
         let short = size.height < 570.0 || width < 720.0;
         let gap = if short { S8 } else { S16 };
         let mut top = column![self.masthead(width)].spacing(gap);
-        if let Some(warning) = &self.integrity.warning {
+        // A mismatched mod has its own alert, with buttons.
+        if let Some(warning) = &self.integrity.warning
+            && !(self.integrity.mismatch && self.integrity.app_ok && self.integrity.plugin_ok)
+        {
             top = top.push(notice(RED, CAUTION, self.short(warning)));
         }
         let content = if let Some(folder) = &self.page {
-            let details = match self.instance(folder) {
+            let mut details = column![].spacing(S16);
+            for alert in self.alerts() {
+                details = details.push(self.banner_view(alert, width - S16));
+            }
+            let details = details.push(match self.instance(folder) {
                 Some(i) => self.details(i, width - S16),
                 None => body("This instance is no longer available.").into(),
-            };
+            });
             top.push(
                 scrollable(container(details).padding(Padding { right: S16, ..Padding::ZERO }))
                     .id("details")
@@ -202,6 +223,9 @@ impl App {
             )
         } else {
             let visible = self.visible();
+            for alert in self.alerts() {
+                top = top.push(self.banner_view(alert, width));
+            }
             if let Some(banner) = self.banner() {
                 top = top.push(self.banner_view(banner, width));
             }
@@ -314,8 +338,7 @@ impl App {
         if self.filter == Filter::Pending {
             labels = labels.push(strong("Pending").color(ACCENT));
         }
-        let editable = visible.iter().filter(|i| self.editable(i)).count();
-        if editable > 0 {
+        if visible.iter().any(|i| self.selectable(i)) {
             let label = if self.marked.is_empty() { "Select all" } else { "Clear selection" };
             labels = labels.push(self.place(small_act(None, label, theme::quiet, Some(Message::MarkVisible)), false));
         }
@@ -354,7 +377,7 @@ impl App {
         let edit = self.editable(i);
         let dirty = self.draft.contains_key(&i.folder);
         let mut head = row![].spacing(S8).align_y(Center);
-        if edit {
+        if self.selectable(i) {
             let mark = Message::Mark(i.folder.clone());
             let focused = self.focusable(&Some(mark.clone()), false);
             let tick =
@@ -394,7 +417,7 @@ impl App {
         head = head.push(tip(pack, format!("{} · {} · Open details", i.name, i.folder))).width(Fill);
         let mut cells = row![].align_y(Center).spacing(S8);
         if edit {
-            let action = self.review_button("On".into(), Origin::Disable(i.folder.clone()), theme::quiet);
+            let action = self.review_button("On", Origin::Disable(vec![i.folder.clone()]), theme::quiet);
             let focused = self.focusable(&action.message, false);
             let toggle = button(
                 container(row![glyph(theme::SHIELD_CHECK, ICON), strong("On")].align_y(Center).spacing(S8))
@@ -455,15 +478,9 @@ impl App {
                 _ => "Invalid settings",
             };
             cells = cells.push(strong(status).color(RED));
-            if matches!(i.guard, Guard::Exposed(_))
-                && self.locked.is_none()
-                && self.prism.configured
-                && self.draft.is_empty()
-                && !self.plan.for_instance(&i.folder).is_empty()
-            {
-                let mut action =
-                    self.review_button("Protect…".into(), Origin::Instance(i.folder.clone()), theme::secondary);
-                action.small = true;
+            if self.draft.is_empty() && self.protectable(i) {
+                let origin = Origin::Protect(vec![i.folder.clone()]);
+                let action = Act { small: true, ..self.review_button("Protect…", origin, theme::secondary) };
                 cells = cells.push(self.place(action, false));
             }
             cells = cells.push(space::horizontal()).width(3.0 * cell_width(width) + 2.0 * S8);
@@ -519,8 +536,8 @@ impl App {
         container(container(line).max_width(width)).center_x(Fill).padding([S12, pad]).style(theme::change_bar).into()
     }
 
-    /// "Review 3 changes…", or the reason it can't be pressed.
-    fn review_button(&self, label: String, origin: Origin, style: Style) -> Act {
+    /// Opens the review of `origin`'s changes. Off while access edits are unsaved.
+    fn review_button(&self, label: impl Into<String>, origin: Origin, style: Style) -> Act {
         act(
             None,
             label,
@@ -530,29 +547,95 @@ impl App {
         )
     }
 
+    /// Runs without the sandbox, and the app can change that.
+    fn protectable(&self, i: &Instance) -> bool {
+        self.locked.is_none()
+            && self.prism.configured
+            && matches!(i.guard, Guard::Exposed(_))
+            && !matches!(self.blocked, Some(Blocked::Path(_)))
+    }
+
     /// The sentence under a disabled Prism button.
     fn blocked_reason(&self) -> Option<String> {
         self.blocked.as_ref().map(|blocked| self.short(&blocked_text(blocked)))
+    }
+
+    /// `detail`, plus why it has to wait. Review is read-only: only confirmation needs Prism closed.
+    fn then(&self, detail: &str) -> String {
+        match self.blocked_reason() {
+            Some(reason) => format!("{detail} {reason}"),
+            None => detail.to_owned(),
+        }
+    }
+
+    /// Files that are not the ones this app came with. Shown on every page, each with its fix.
+    fn alerts(&self) -> Vec<Banner> {
+        let prism = &self.prism;
+        let mut alerts = Vec::new();
+        let wrapper = self.tilde(&prism.wrapper);
+        let used = matches!(prism.global, Wrap::Sandbox(_))
+            || prism.instances.iter().any(|i| matches!(i.guard, Guard::Global | Guard::Own));
+        let script = match prism.installed {
+            Installed::Outdated => Some((
+                "Sandbox script doesn’t match this app",
+                format!(
+                    "The SHA-256 of {wrapper} differs. It’s from another version, or something changed it. Updating keeps each pack’s access."
+                ),
+                "Update the sandbox…",
+            )),
+            Installed::Missing if used => Some((
+                "Sandbox script missing",
+                format!("Sandboxed packs can’t start until it is installed at {wrapper}."),
+                "Install the sandbox…",
+            )),
+            _ => None,
+        };
+        if let Some((title, detail, label)) = script
+            && prism.error.is_none()
+            && self.locked.is_none()
+            && !matches!(self.blocked, Some(Blocked::Path(_)))
+        {
+            alerts.push(Banner {
+                color: RED,
+                symbol: CAUTION,
+                title: title.to_owned(),
+                detail: if self.draft.is_empty() {
+                    self.then(&detail)
+                } else {
+                    format!("{detail} Save or discard access changes first.")
+                },
+                buttons: vec![self.review_button(label, Origin::Script, theme::primary)],
+            });
+        }
+        if self.integrity.mismatch {
+            let ready = self.blocked.is_none();
+            alerts.push(Banner {
+                color: RED,
+                symbol: CAUTION,
+                title: "SandboxCheck doesn’t match this app".to_owned(),
+                detail: self.then(
+                    "The SHA-256 of mods/sandboxcheck.jar differs. It’s from another version, or something changed it.",
+                ),
+                buttons: vec![
+                    act(None, "Remove", theme::danger, ready.then_some(Message::RepairPlugin(false))),
+                    act(
+                        None,
+                        "Update SandboxCheck",
+                        theme::primary,
+                        (ready && self.integrity.plugin_ok).then_some(Message::RepairPlugin(true)),
+                    ),
+                ],
+            });
+        }
+        alerts
     }
 
     /// The one banner, by priority. None when everything is fine.
     fn banner(&self) -> Option<Banner> {
         let prism = &self.prism;
         let (total, exposed) = (prism.instances.len(), prism.exposed());
-        let wrapper = self.tilde(&prism.wrapper);
-        let count = self.plan.all().len();
-        let review = || {
-            if count == 0 {
-                return vec![];
-            }
-            let label = format!("Review {count} change{}…", if count == 1 { "" } else { "s" });
-            vec![self.review_button(label, Origin::All, theme::primary)]
-        };
-        // Review is read-only. Only confirmation needs Prism closed.
-        let then = |detail: &str| match self.blocked_reason() {
-            Some(reason) => format!("{detail} {reason}"),
-            None => detail.to_owned(),
-        };
+        let review = |label: &str, origin| vec![self.review_button(label, origin, theme::primary)];
+        let then = |detail: &str| self.then(detail);
         let banner = |color, symbol, title: String, detail: String, buttons: Vec<Act>| {
             let detail = if !buttons.is_empty() && !self.draft.is_empty() {
                 "Save or discard access changes before editing Prism.".into()
@@ -600,42 +683,25 @@ impl App {
                     &self.home.join(".local/share/PrismLauncher/instances").join(&instance.folder).join("instance.cfg")
                 )
             );
-            banner(RED, CAUTION, title, detail, review())
+            banner(RED, CAUTION, title, detail, vec![])
         } else if total == 0 && default_pending {
             let detail =
-                then("Use the sandbox by default for new instances. You’ll review the files before anything changes.");
-            banner(ACCENT, theme::SHIELD, "Set up Prism Sandbox".to_owned(), detail, review())
+                then("Use the sandbox by default for new packs. You’ll see the files before anything changes.");
+            let buttons = review("Set up the sandbox…", Origin::Default);
+            banner(ACCENT, theme::SHIELD, "Set up Prism Sandbox".to_owned(), detail, buttons)
         } else if exposed > 0 {
             let title = format!("{exposed} of {total} not sandboxed");
-            let detail = then("Mods in these instances can reach everything you can.");
-            banner(RED, theme::SHIELD_OFF, title, detail, review())
-        } else if count > 1 || default_pending {
-            banner(
-                AMBER,
-                CAUTION,
-                "Review Prism setup".into(),
-                then("Check the default command and sandbox script."),
-                review(),
-            )
-        } else if prism.installed != Installed::Current {
-            let (title, detail, label) = if prism.installed == Installed::Missing {
-                (
-                    "Sandbox script missing",
-                    format!("No instance will start until it is installed at {wrapper}."),
-                    "Install the sandbox…",
-                )
-            } else {
-                (
-                    "Sandbox out of date",
-                    format!("{wrapper} differs from this app's version. Updating it changes no setting."),
-                    "Update the sandbox…",
-                )
-            };
-            let buttons = vec![self.review_button(label.to_owned(), Origin::Script, theme::primary)];
-            banner(AMBER, CAUTION, title.to_owned(), then(&detail), buttons)
-        } else if count > 0 {
+            let detail = then("Mods in these packs can reach everything you can.");
+            let label = if exposed == 1 { "Protect 1 pack…".into() } else { format!("Protect {exposed} packs…") };
+            banner(RED, theme::SHIELD_OFF, title, detail, review(&label, Origin::Exposed))
+        } else if default_pending {
+            let detail = then("Prism’s default command doesn’t run the sandbox. Your current packs aren’t affected.");
+            let buttons = review("Protect new packs…", Origin::Default);
+            banner(AMBER, CAUTION, "New packs start without the sandbox".to_owned(), detail, buttons)
+        } else if !self.scope(&Origin::Flags(None)).changes.is_empty() {
             let detail = then("A launch command forces some permissions on. Move them into the app to change them.");
-            banner(AMBER, CAUTION, "Command flags active".to_owned(), detail, review())
+            let buttons = review("Move into the app…", Origin::Flags(None));
+            banner(AMBER, CAUTION, "Command flags active".to_owned(), detail, buttons)
         } else {
             None
         }
@@ -646,7 +712,7 @@ impl App {
         for ((name, profile), detail) in PRESETS.into_iter().zip([
             "Temporary worlds · offline · muted",
             "Keep worlds · offline · sound and mic",
-            "Keep worlds · online · sound and mic",
+            "Default · keep worlds · online · sound and mic",
         ]) {
             let enabled = profile.or(forced) == profile;
             let action = self.place(
@@ -687,16 +753,7 @@ impl App {
                         false,
                     ));
             }
-            let states = PERMISSIONS
-                .iter()
-                .zip(profile.base.flags())
-                .map(|(p, on)| p.states[on as usize])
-                .collect::<Vec<_>>()
-                .join(" · ");
-            choices = choices.push(
-                column![line.wrap(), small(format!("{states} · {} host exceptions", profile.exceptions())).color(SOFT)]
-                    .spacing(S4),
-            );
+            choices = choices.push(column![line.wrap(), self.contents(profile)].spacing(S4));
         }
         if forced != Options::default() {
             choices = choices.push(notice(
@@ -708,15 +765,69 @@ impl App {
         choices.into()
     }
 
+    /// Everything a profile holds: access, shared paths and danger zone, by name.
+    fn contents(&self, policy: &Policy) -> Element<'static, Message> {
+        let or_none = |items: Vec<String>| if items.is_empty() { "none".to_owned() } else { items.join(", ") };
+        let states: Vec<_> = PERMISSIONS.iter().zip(policy.base.flags()).map(|(p, on)| p.states[on as usize]).collect();
+        let mounts = policy.mounts.iter().map(|m| {
+            let mode = if m.writable { "read/write" } else { "read only" };
+            format!("{} ({mode})", self.tilde(m.path.as_ref()))
+        });
+        let grants =
+            GRANTS.iter().filter(|(id, ..)| policy.allow.contains(*id)).map(|(_, label, _)| (*label).to_owned());
+        let line = |label, value: String, open: bool| {
+            small(format!("{label}: {value}"))
+                .color(if open { AMBER } else { SOFT })
+                .wrapping(text::Wrapping::WordOrGlyph)
+        };
+        column![
+            line("Access", states.join(" · "), false),
+            line("Shared paths", or_none(mounts.collect()), !policy.mounts.is_empty()),
+            line("Danger zone", or_none(grants.collect()), !policy.allow.is_empty()),
+        ]
+        .spacing(S4)
+        .into()
+    }
+
     fn batch(&self, width: f32) -> Element<'_, Message> {
-        let forced = self
-            .prism
-            .instances
-            .iter()
-            .filter(|i| self.marked.contains(&i.folder))
-            .fold(Options::default(), |a, i| a.or(i.flags));
-        let mut list =
-            column![body("Choose one change. Review the affected packs before saving.").color(SOFT)].spacing(S16);
+        let marked = || self.prism.instances.iter().filter(|i| self.marked.contains(&i.folder));
+        let folders = |guard: &dyn Fn(&Instance) -> bool| -> Vec<String> {
+            marked().filter(|i| guard(i)).map(|i| i.folder.clone()).collect()
+        };
+        let (on, off) = (folders(&|i| self.editable(i)), folders(&|i| self.protectable(i)));
+        let (active, exposed) = (on.len(), off.len());
+        let mut switch = row![].spacing(S8);
+        for (label, count, origin) in
+            [("Turn off", active, Origin::Disable(on)), ("Turn on", exposed, Origin::Protect(off))]
+        {
+            let action = self.review_button(format!("{label} for {count}…"), origin, theme::secondary);
+            let message = action.message.filter(|_| count > 0);
+            switch = switch.push(self.place(Act { small: true, message, ..action }, true));
+        }
+        let mut sandbox = column![
+            heading("Sandbox"),
+            small(format!("{active} on · {} off", self.marked.len() - active)).color(SOFT),
+            switch
+        ]
+        .spacing(S8);
+        if !self.draft.is_empty() {
+            sandbox = sandbox.push(small("Save or discard access changes before turning it on or off.").color(AMBER));
+        }
+        if active == 0 {
+            return sandbox.push(small("Turn the sandbox on to set access.").color(SOFT)).into();
+        }
+        let forced = marked().fold(Options::default(), |a, i| a.or(i.flags));
+        let mut list = column![
+            sandbox,
+            divider(),
+            body(if active == self.marked.len() {
+                "Or change access. You’ll review it before saving.".to_owned()
+            } else {
+                format!("Or change access. This skips packs with the sandbox off, so it applies to {active}.")
+            })
+            .color(SOFT)
+        ]
+        .spacing(S16);
         for (idx, p) in PERMISSIONS.iter().enumerate() {
             let mut buttons = row![].spacing(S8);
             for on in [false, true] {
@@ -808,11 +919,37 @@ impl App {
             .style(theme::tick(focused));
         let mut check = column![plugin,
             small("Optional · stops the game on known exposures, including some deliberate exceptions. It adds no protection. Changes the mods folder immediately.").color(SOFT),
-            small(&self.integrity.plugin).color(MUTED).wrapping(text::Wrapping::WordOrGlyph)].spacing(S8);
+            small(self.integrity.requirement.unwrap_or(&self.integrity.plugin)).color(MUTED).wrapping(text::Wrapping::WordOrGlyph)].spacing(S8);
         if let Some(reason) = self.blocked_reason() {
             check = check.push(small(reason).color(AMBER));
         }
         container(check).padding(S16).width(Fill).style(theme::banner(theme::CAPABILITY[1])).into()
+    }
+
+    /// The pack's sandbox as one shield: green while on, red and struck through while off.
+    fn shield<'a>(&'a self, i: &'a Instance) -> Element<'a, Message> {
+        let on = matches!(i.guard, Guard::Global | Guard::Own);
+        let folders = vec![i.folder.clone()];
+        let origin = if on { Origin::Disable(folders) } else { Origin::Protect(folders) };
+        let message = self
+            .review_button("", origin, theme::quiet)
+            .message
+            .filter(|_| if on { self.locked.is_none() } else { self.protectable(i) });
+        let hint = match (&i.guard, message.is_some()) {
+            (Guard::Unreadable(_), _) => "Can’t tell whether the sandbox is on.",
+            (_, false) if !self.draft.is_empty() => "Save or discard edits before turning the sandbox on or off.",
+            (_, true) if on => "Sandbox is on. Click to turn it off…",
+            (_, true) => "Sandbox is off. Click to turn it on…",
+            (_, false) if on => "Sandbox is on.",
+            (_, false) => "Sandbox is off.",
+        };
+        let (symbol, color) = if on { (theme::SHIELD_CHECK, MINT) } else { (theme::SHIELD_OFF, RED) };
+        let focused = self.focusable(&message, false);
+        let toggle = button(glyph(symbol, ICON_HEADER))
+            .padding(S8)
+            .on_press_maybe(message)
+            .style(theme::ring(theme::cell(color, true, false), focused));
+        tip(toggle, hint.to_owned())
     }
 
     /// Paths and the instance's command, in mono, cut in the middle to fit.
@@ -834,7 +971,9 @@ impl App {
         .spacing(S4)
         .width(Fill);
         let mut details = column![
-            row![canvas(Landscape(&instance.folder)).width(64).height(64), summary].spacing(S16).align_y(Center),
+            row![canvas(Landscape(&instance.folder)).width(64).height(64), summary, self.shield(instance)]
+                .spacing(S16)
+                .align_y(Center),
         ]
         .spacing(S16)
         .width(Fill);
@@ -890,8 +1029,9 @@ impl App {
                     self.focusable(&Some(Message::FocusName), false);
                     let name = self.profile_name.trim();
                     let label = if self.profiles.contains_key(name) { "Replace profile" } else { "Save profile" };
-                    return details.push(title("Save this access as a profile"))
-                        .push(body("Includes pending changes, shared paths and host exceptions. Applying a profile copies its settings; changing it later won’t affect packs.").color(SOFT))
+                    return details.push(title("Save this pack’s setup as a profile"))
+                        .push(body("Saves everything below, including unsaved changes. Applying a profile replaces all of it; changing the profile later won’t affect packs.").color(SOFT))
+                        .push(self.contents(&policy))
                         .push(text_input("Profile name", &self.profile_name).id("profile").on_input(Message::ProfileName).padding(S12).style(theme::input))
                         .push(self.place(act(None,label,theme::primary,(!name.is_empty() && self.profile_error.is_none()).then_some(Message::SaveProfile)),false))
                         .push(divider()).push(self.edits(instance.flags,width)).into();
@@ -929,15 +1069,59 @@ impl App {
                             false,
                         )
                     };
-                    details = details.push(title("Share a host file or folder"))
+                    let current = self.granted(instance).mounts;
+                    let access = |mounts: &[crate::policy::Mount], path: &str| {
+                        mounts.iter().find(|m| m.path == path).map(|m| m.writable)
+                    };
+                    let mut table = column![row![
+                        caption("Common folders").color(MUTED),
+                        space::horizontal(),
+                        caption("Access").color(MUTED)
+                    ]]
+                    .spacing(S12);
+                    for ((name, _, why), path) in COMMON.iter().zip(&self.common) {
+                        let (now, saved) = (access(&policy.mounts, path), access(&current, path));
+                        let mut choices = row![].spacing(S4);
+                        for (label, value, color) in
+                            [("None", None, MINT), ("Read only", Some(false), AMBER), ("Read/write", Some(true), RED)]
+                        {
+                            let message = Some(Message::Share(path.clone(), value));
+                            let focused = self.focusable(&message, false);
+                            let (chosen, changed) = (now == value, now == value && now != saved);
+                            choices = choices.push(
+                                button(container(caption(label)).center_x(Fill))
+                                    .width(96)
+                                    .padding([S8, S4])
+                                    .on_press_maybe(message)
+                                    .style(theme::ring(theme::cell(color, chosen, changed), focused)),
+                            );
+                        }
+                        let text = column![
+                            heading(*name),
+                            mono(self.tilde(path.as_ref())).color(SOFT),
+                            small(*why).color(MUTED)
+                        ]
+                        .spacing(S4)
+                        .width(Fill);
+                        let line: Element<'_, Message> = if width < 560.0 {
+                            column![text, choices].spacing(S8).into()
+                        } else {
+                            row![text, choices].spacing(S16).align_y(Center).into()
+                        };
+                        table = table.push(divider()).push(line);
+                    }
+                    details = details
+                        .push(container(table).padding(S16).width(Fill).style(theme::badge(theme::EDGE)))
+                        .push(title("Other files and folders"))
                         .push(body("Bubblewrap mounts the path at the same location. Mods can read everything inside. With write access they can also change or delete it.").color(SOFT))
                         .push(text_input("Absolute path · no links", &self.mount_path).id("path").on_input(Message::MountPath).padding(S12).style(theme::input))
                         .push(row![add("Add read only",false),add("Add read/write",true)].spacing(S12).wrap())
                         .push(divider());
-                    if policy.mounts.is_empty() {
-                        details = details.push(small("No extra paths shared.").color(MUTED));
+                    let others: Vec<_> = policy.mounts.into_iter().filter(|m| !self.common.contains(&m.path)).collect();
+                    if others.is_empty() {
+                        details = details.push(small("No other paths shared.").color(MUTED));
                     }
-                    for m in policy.mounts {
+                    for m in others {
                         let mode =
                             if m.writable { strong("Read/write").color(RED) } else { strong("Read only").color(MINT) };
                         details = details.push(
@@ -957,9 +1141,9 @@ impl App {
                 Section::Access => {}
             }
             if instance.flags != Options::default() && self.draft.is_empty() {
-                let origin = if instance.own { Origin::Instance(instance.folder.clone()) } else { Origin::All };
-                details = details
-                    .push(self.place(self.review_button("Move into the app…".into(), origin, theme::secondary), false));
+                let origin = Origin::Flags(instance.own.then(|| instance.folder.clone()));
+                details =
+                    details.push(self.place(self.review_button("Move into the app…", origin, theme::secondary), false));
             }
             let current = self.granted(instance);
             for (idx, p) in PERMISSIONS.iter().enumerate() {
@@ -988,19 +1172,7 @@ impl App {
             }
             details = details
                 .push(self.sandbox_check())
-                .push(self.edits(instance.flags, width))
-                .push(divider())
                 .push(small("Game and mod settings persist even with temporary worlds.").color(MUTED));
-            if self.draft.is_empty() {
-                details = details.push(self.place(
-                    self.review_button(
-                        "Disable sandboxing…".into(),
-                        Origin::Disable(instance.folder.clone()),
-                        theme::danger,
-                    ),
-                    false,
-                ));
-            }
         } else if let Guard::Exposed(_) = instance.guard {
             details = details.push(notice(
                 RED,
@@ -1008,18 +1180,9 @@ impl App {
                 "Mods can read your files, use your network and change other instances.".into(),
             ));
             if self.locked.is_none() {
-                if self.prism.configured
-                    && self.draft.is_empty()
-                    && !self.plan.for_instance(&instance.folder).is_empty()
-                {
-                    details = details.push(self.place(
-                        self.review_button(
-                            "Protect…".into(),
-                            Origin::Instance(instance.folder.clone()),
-                            theme::primary,
-                        ),
-                        false,
-                    ));
+                if self.draft.is_empty() && self.protectable(instance) {
+                    let origin = Origin::Protect(vec![instance.folder.clone()]);
+                    details = details.push(self.place(self.review_button("Protect…", origin, theme::primary), false));
                 }
                 details = details.push(self.sandbox_check()).push(heading("After sandboxing"));
                 let policy = self.settings(&instance.folder);
@@ -1140,7 +1303,7 @@ impl App {
                 self.frame_dialog(
                     ACCENT,
                     theme::SHIELD,
-                    format!("Edit access · {} selected", self.marked.len()),
+                    format!("Edit {} pack{}", self.marked.len(), if self.marked.len() == 1 { "" } else { "s" }),
                     self.batch(width),
                     vec![act(None, "Cancel", theme::secondary, Some(Message::CloseDialog))],
                     window,
@@ -1182,8 +1345,12 @@ impl App {
                     body("Protect your computer from malicious mods. The game itself, saved worlds and session token are not protected."),
                     small("BUR4KBEY · MIT   /   Bricolage Grotesque & JetBrains Mono · OFL   /   Lucide · ISC").color(SOFT),
                     divider(), heading("Release verification · SHA-256"),
-                    mono(&self.integrity.app).color(SOFT).wrapping(text::Wrapping::WordOrGlyph),
-                    mono(&self.integrity.plugin).color(SOFT).wrapping(text::Wrapping::WordOrGlyph),
+                    checksum(self.integrity.app_ok, self.integrity.app.clone()),
+                    checksum(self.integrity.plugin_ok, self.integrity.plugin.clone()),
+                    checksum(self.prism.installed == Installed::Current, match &self.prism.script_sha {
+                        Some(sha) => format!("Sandbox script · {sha}"),
+                        None => "Sandbox script · not installed".into(),
+                    }),
                     small("Compare SHA256SUMS with the signed release attestation before trusting an installation. A local match alone does not prove who built it.").color(MUTED),
                     self.place(small_act(None, "GitHub · BUR4KBEY", theme::secondary, Some(Message::OpenLink(integrity::REPO))), false),
                     self.place(small_act(None, "Release files & attestation", theme::secondary, Some(Message::OpenLink(integrity::RELEASE))), false)
@@ -1191,14 +1358,14 @@ impl App {
                 vec![act(None, "Done", theme::secondary, Some(Message::CloseDialog))],
                 window,
             ),
-            Dialog::Review { plan, ticked, error } => self.review_dialog(plan, ticked, error, window),
+            Dialog::Review { origin, plan, error } => self.review_dialog(origin, plan, error, window),
             Dialog::Result { error } => self.result_dialog(error.as_deref(), window),
             Dialog::Reset => self.frame_dialog(
                 RED,
                 CAUTION,
                 "Reset the settings file?".to_owned(),
                 body(format!(
-                    "This clears saved permissions for all packs. Existing worlds stay on disk, but sandboxed games start with temporary worlds, no network and no audio unless a launch command grants access. The original file is kept as {}.broken-<date>.",
+                    "This clears the saved access of all packs, including any you locked down. They go back to the default: worlds kept, network, sound and microphone on. The original file is kept as {}.broken-<date>.",
                     self.tilde(&self.config_path)
                 ))
                 .color(theme::SOFT)
@@ -1222,7 +1389,7 @@ impl App {
                             unused.join(", ")
                         ))
                         .color(SOFT),
-                        small("If one of them was renamed, its permissions are lost: the renamed instance starts sealed.")
+                        small("If one of them was renamed, its choices are lost: the renamed instance has the default access.")
                             .color(SOFT),
                     ]
                     .spacing(S8)
@@ -1240,8 +1407,8 @@ impl App {
     /// Show exactly which files will change before writing anything.
     fn review_dialog<'a>(
         &'a self,
+        origin: &'a Origin,
         plan: &'a crate::prism::Plan,
-        ticked: &'a [ChangeId],
         error: &'a Option<String>,
         window: Size,
     ) -> Element<'a, Message> {
@@ -1254,27 +1421,11 @@ impl App {
         if let Some(error) = error {
             list = list.push(notice(RED, theme::FAILED, self.short(error)));
         }
-        let disabling = matches!(ticked, [ChangeId::Disable(_)]);
         for change in &plan.changes {
-            let on = ticked.contains(&change.id);
-            let locked = plan.locked(&change.id, ticked);
-            let tick: Element<'_, Message> = if disabling {
-                strong(&change.title).into()
-            } else {
-                let id = change.id.clone();
-                let focused = self.focusable(&(!locked).then(|| Message::Pick(change.id.clone(), !on)), false);
-                checkbox(on)
-                    .label(change.title.as_str())
-                    .on_toggle_maybe((!locked).then_some(move |on| Message::Pick(id.clone(), on)))
-                    .text_size(theme::BODY_SIZE)
-                    .spacing(S12)
-                    .style(theme::tick(focused))
-                    .width(Fill)
-                    .into()
-            };
             let file = self.tilde(&change.file);
             let mut facts =
-                column![tip(mono(middle(&file, mono_fits(width - S32 - S16))).color(MUTED), file)].spacing(S4);
+                column![strong(&change.title), tip(mono(middle(&file, mono_fits(width - S16))).color(MUTED), file)]
+                    .spacing(S4);
             if change.id != ChangeId::Script {
                 facts = facts
                     .push(mono(format!("Now   {}", self.short(&change.old))).color(SOFT))
@@ -1292,41 +1443,41 @@ impl App {
             for (key, value) in &change.copied {
                 facts = facts.push(mono(format!("{key}={value}")).color(SOFT));
             }
-            if locked {
-                facts = facts.push(notice(MUTED, theme::LOCK, "Needed by the commands you ticked.".to_owned()));
-            }
-            let left = if disabling { 0.0 } else { S32 };
-            list = list
-                .push(divider())
-                .push(column![tick, container(facts).padding(Padding { left, ..Padding::ZERO })].spacing(S8));
+            list = list.push(divider()).push(facts);
         }
-        let count = ticked.len();
-        let label = format!("Make {count} change{}", if count == 1 { "" } else { "s" });
-        let ready = count > 0 && self.blocked.is_none();
         if let Some(reason) = self.blocked_reason() {
             list = list.push(notice(AMBER, CAUTION, reason));
         }
-        let (color, symbol, title, confirm) = if disabling {
-            (
-                RED,
-                theme::SHIELD_OFF,
-                "Disable sandboxing?",
-                act(None, "Disable sandboxing", theme::danger, ready.then_some(Message::Confirm)),
-            )
-        } else {
-            (
-                MINT,
-                theme::SHIELD,
-                "Review changes to Prism",
-                act(None, label, theme::primary, ready.then_some(Message::Confirm)),
-            )
+        let packs = |verb: &str, count: usize, folder: Option<&String>| match folder.and_then(|f| self.instance(f)) {
+            Some(i) if count == 1 => format!("{verb} {}?", i.name),
+            _ => format!("{verb} {count} pack{}?", if count == 1 { "" } else { "s" }),
         };
+        let (heading_text, confirm) = match origin {
+            Origin::Disable(folders) => {
+                (packs("Turn off the sandbox for", folders.len(), folders.first()), "Turn off the sandbox")
+            }
+            Origin::Protect(folders) => (packs("Protect", folders.len(), folders.first()), "Protect"),
+            Origin::Exposed => (packs("Protect", self.prism.exposed(), None), "Protect"),
+            Origin::Default => ("Use the sandbox for new packs?".to_owned(), "Use the sandbox"),
+            Origin::Flags(_) => ("Move launch flags into the app?".to_owned(), "Move flags"),
+            Origin::Script if self.prism.installed == Installed::Missing => {
+                ("Install the sandbox script?".to_owned(), "Install script")
+            }
+            Origin::Script => ("Update the sandbox script?".to_owned(), "Update script"),
+            Origin::All => ("Set up the sandbox?".to_owned(), "Set up"),
+        };
+        let (color, symbol, style): (_, _, Style) = if matches!(origin, Origin::Disable(_)) {
+            (RED, theme::SHIELD_OFF, theme::danger)
+        } else {
+            (MINT, theme::SHIELD, theme::primary)
+        };
+        let ready = self.blocked.is_none().then_some(Message::Confirm);
         self.frame_dialog(
             color,
             symbol,
-            title.to_owned(),
+            heading_text,
             list.into(),
-            vec![act(None, "Cancel", theme::secondary, Some(Message::CloseDialog)), confirm],
+            vec![act(None, "Cancel", theme::secondary, Some(Message::CloseDialog)), act(None, confirm, style, ready)],
             window,
         )
     }
@@ -1361,13 +1512,6 @@ impl App {
                 .spacing(S12)
                 .align_y(Center),
             );
-        }
-        if report.untouched > 0 {
-            let line = match report.untouched {
-                1 => "1 change left as it was. It stays in the list of things to fix.".to_owned(),
-                n => format!("{n} changes left as they were. They stay in the list of things to fix."),
-            };
-            list = list.push(notice(MUTED, theme::INFO, line));
         }
         if changed > 0 && !report.undone {
             list = list.push(notice(

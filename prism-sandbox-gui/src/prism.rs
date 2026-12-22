@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::Options;
+use crate::{Options, STANDARD, integrity};
 
 /// The wrapper this app was built with. It installs exactly this version.
 pub const WRAPPER: &str = include_str!("../../prism-sandbox");
@@ -67,6 +67,10 @@ pub enum Installed {
 pub struct Prism {
     pub wrapper: PathBuf,
     pub installed: Installed,
+    /// SHA-256 of the installed script, if it can be read.
+    pub script_sha: Option<String>,
+    /// What the installed script gives a sandboxed instance without a settings entry.
+    pub fallback: Options,
     pub global: Wrap,
     /// `prismlauncher.cfg` exists. Prism writes it the first time it runs.
     pub configured: bool,
@@ -77,11 +81,16 @@ pub struct Prism {
 impl Prism {
     pub fn read(home: &Path) -> Self {
         let wrapper = home.join(".local/bin/prism-sandbox");
-        let installed = match fs::read(&wrapper) {
-            Ok(script) if script == WRAPPER.as_bytes() && is_executable(&wrapper) => Installed::Current,
-            Ok(_) => Installed::Outdated,
-            Err(_) => Installed::Missing,
+        let script = fs::read(&wrapper).ok();
+        let installed = match &script {
+            Some(script) if script == WRAPPER.as_bytes() && is_executable(&wrapper) => Installed::Current,
+            Some(_) => Installed::Outdated,
+            None => Installed::Missing,
         };
+        // Scripts up to v0.5.0 gave such instances nothing.
+        let old = script.as_ref().is_some_and(|script| !String::from_utf8_lossy(script).contains("DEFAULT_ACCESS"));
+        let fallback = if old { Options::default() } else { STANDARD };
+        let script_sha = script.map(|script| integrity::sha256(&script));
         let command = wrapper.to_string_lossy();
         let root = home.join(".local/share/PrismLauncher");
         let mut error = None;
@@ -140,7 +149,7 @@ impl Prism {
             Err(err) => error = Some(format!("Cannot read {}: {err}", root.join("instances").display())),
         }
         instances.sort_by(|a, b| natural(&a.name, &b.name));
-        Prism { wrapper, installed, global, configured, instances, error }
+        Prism { wrapper, installed, script_sha, fallback, global, configured, instances, error }
     }
 
     pub fn exposed(&self) -> usize {
@@ -385,7 +394,7 @@ pub enum Blocked {
     Running,
 }
 
-/// The changes offered together in one review.
+/// The changes offered together in one review. Confirming makes all of them.
 #[derive(Clone)]
 pub struct Plan {
     pub changes: Vec<Change>,
@@ -444,13 +453,13 @@ fn adopt(change: &mut Change, global: &str) {
                       Later edits to those global commands will not reach this instance.";
 }
 
-/// Works out every pending change. Reads the files again, so it is current.
-pub fn plan(home: &Path) -> Plan {
+#[cfg(test)]
+fn plan(home: &Path) -> Plan {
     pending(home, &Prism::read(home), None)
 }
 
 /// Disabling is a separate, explicit request. Never mix it with repairs.
-pub fn pending(home: &Path, prism: &Prism, disable: Option<&str>) -> Plan {
+pub fn pending(home: &Path, prism: &Prism, disable: Option<&[String]>) -> Plan {
     let script_required = prism.installed == Installed::Missing || !is_executable(&prism.wrapper);
     let mut changes = Vec::new();
     let Ok(command) = command(home) else {
@@ -515,7 +524,9 @@ pub fn pending(home: &Path, prism: &Prism, disable: Option<&str>) -> Plan {
         });
     }
     for instance in &prism.instances {
-        if disable.is_some_and(|folder| folder != instance.folder) || matches!(instance.guard, Guard::Unreadable(_)) {
+        if disable.is_some_and(|folders| !folders.contains(&instance.folder))
+            || matches!(instance.guard, Guard::Unreadable(_))
+        {
             continue;
         }
         let path = root.join("instances").join(&instance.folder).join("instance.cfg");
@@ -554,7 +565,7 @@ pub fn pending(home: &Path, prism: &Prism, disable: Option<&str>) -> Plan {
                 change.effect += " The app keeps the permissions from this command for when you sandbox it again.";
             }
             changes.push(change);
-            break;
+            continue;
         }
         match (&instance.guard, instance.own) {
             (Guard::Exposed(_), true) => {
@@ -609,55 +620,23 @@ impl Plan {
         self.changes.iter().find(|change| &change.id == id)
     }
 
-    /// Whether `id` can be unticked while `ticked` holds the rest: the script
-    /// is locked on while any command change needs it.
-    pub fn locked(&self, id: &ChangeId, ticked: &[ChangeId]) -> bool {
-        *id == ChangeId::Script && self.script_required && ticked.iter().any(|other| *other != ChangeId::Script)
-    }
-
-    /// `ticked` with `id` turned on or off, keeping alternatives apart: an
-    /// instance gets either the default command or its own, never both.
-    pub fn toggle(&self, ticked: &[ChangeId], id: &ChangeId, on: bool) -> Vec<ChangeId> {
-        let mut next: Vec<ChangeId> = ticked.iter().filter(|other| *other != id).cloned().collect();
-        if on {
-            match id {
-                ChangeId::Default => next.retain(|other| !matches!(other, ChangeId::Adopt(_))),
-                ChangeId::Adopt(_) => next.retain(|other| *other != ChangeId::Default),
-                _ => {}
-            }
-            next.push(id.clone());
-        }
-        self.settle(next)
-    }
-
-    /// Adds the script when a command change needs it, in plan order.
-    fn settle(&self, mut ticked: Vec<ChangeId>) -> Vec<ChangeId> {
-        if self.get(&ChangeId::Script).is_some() && self.locked(&ChangeId::Script, &ticked) {
-            ticked.push(ChangeId::Script);
-        }
-        self.changes.iter().map(|change| change.id.clone()).filter(|id| ticked.contains(id)).collect()
+    /// Only the changes `keep` asks for, plus the script when their commands can't run without it.
+    pub fn pick(mut self, keep: impl Fn(&ChangeId) -> bool) -> Plan {
+        let script =
+            self.script_required && self.changes.iter().any(|change| change.id != ChangeId::Script && keep(&change.id));
+        self.changes.retain(|change| keep(&change.id) || script && change.id == ChangeId::Script);
+        self
     }
 
     /// Everything except the per-instance alternatives to the default command.
-    pub fn all(&self) -> Vec<ChangeId> {
-        let ids = self.changes.iter().map(|change| change.id.clone());
+    pub fn all(self) -> Plan {
         let has_default = self.get(&ChangeId::Default).is_some();
-        self.settle(ids.filter(|id| !(has_default && matches!(id, ChangeId::Adopt(_)))).collect())
+        self.pick(|id| !(has_default && matches!(id, ChangeId::Adopt(_))))
     }
 
-    /// The changes for one instance: its own command, or its flags.
-    pub fn for_instance(&self, folder: &str) -> Vec<ChangeId> {
-        let ids = self.changes.iter().map(|change| change.id.clone());
-        self.settle(ids.filter(|id| id.folder() == Some(folder)).collect())
-    }
-
-    pub fn script(&self) -> Vec<ChangeId> {
-        self.settle(vec![ChangeId::Script])
-    }
-
-    /// Flags to move into the settings file before `ticked` is written.
-    pub fn moves(&self, ticked: &[ChangeId]) -> Vec<(String, Options)> {
-        ticked.iter().filter_map(|id| self.get(id)).flat_map(|change| change.moves.clone()).collect()
+    /// Flags to move into the settings file before the commands are written.
+    pub fn moves(&self) -> impl Iterator<Item = &(String, Options)> {
+        self.changes.iter().flat_map(|change| &change.moves)
     }
 }
 
@@ -688,8 +667,6 @@ pub struct Restore {
 #[derive(Clone, Debug)]
 pub struct Report {
     pub rows: Vec<Row>,
-    /// Pending changes left unticked, for the collapsed line.
-    pub untouched: usize,
     pub undo: Vec<Restore>,
     /// This report is the undo of an earlier one.
     pub undone: bool,
@@ -733,15 +710,15 @@ fn set_lines(path: &Path, lines: &[(&'static str, Option<String>)], what: &str) 
     Ok(Some(Restore { path, what: what.to_owned(), lines: record }))
 }
 
-/// Makes the `ticked` changes of `plan`, in the order SPEC.md §4.2 sets:
+/// Makes the changes in `plan`, in the order SPEC.md sets:
 /// script, `prismlauncher.cfg`, then each `instance.cfg`. The caller checks
 /// `blocked` and moves flags into the settings file first. A failed file is
 /// reported and the rest continue.
-pub fn apply(home: &Path, plan: &Plan, ticked: &[ChangeId]) -> Report {
+pub fn apply(home: &Path, plan: &Plan) -> Report {
     let wrapper = home.join(".local/bin/prism-sandbox");
     let mut rows = Vec::new();
     let mut undo = Vec::new();
-    for change in plan.changes.iter().filter(|change| ticked.contains(&change.id)) {
+    for change in &plan.changes {
         let what = match &change.id {
             ChangeId::Script => "Sandbox script".to_owned(),
             ChangeId::Default => "Prism's default command".to_owned(),
@@ -777,7 +754,7 @@ pub fn apply(home: &Path, plan: &Plan, ticked: &[ChangeId]) -> Report {
     }
     // Failed first, then changed.
     rows.sort_by_key(|row| row.outcome != Outcome::Failed);
-    Report { rows, untouched: plan.changes.len() - ticked.len().min(plan.changes.len()), undo, undone: false }
+    Report { rows, undo, undone: false }
 }
 
 fn quoted(value: &str) -> String {
@@ -809,7 +786,7 @@ pub fn undo(report: &Report) -> Report {
         });
     }
     rows.sort_by_key(|row| row.outcome != Outcome::Failed);
-    Report { rows, untouched: 0, undo: Vec::new(), undone: true }
+    Report { rows, undo: Vec::new(), undone: true }
 }
 
 #[cfg(test)]
@@ -864,21 +841,15 @@ mod tests {
         assert!(plan.get(&own("b")).unwrap().effect.contains("mangohud"));
         assert!(plan.script_required);
 
-        // From the banner: the default command, not the per-instance alternatives.
-        assert_eq!(plan.all(), [ChangeId::Script, ChangeId::Default, own("b")]);
-        // From a page: that instance only, plus the script it needs.
-        assert_eq!(plan.for_instance("a"), [ChangeId::Script, adopt("a")]);
-        assert_eq!(plan.script(), [ChangeId::Script]);
-        // Alternatives exclude each other; the missing script stays locked on.
-        let ticked = plan.toggle(&plan.all(), &adopt("a"), true);
-        assert_eq!(ticked, [ChangeId::Script, adopt("a"), own("b")]);
-        assert_eq!(plan.toggle(&ticked, &ChangeId::Default, true), [ChangeId::Script, ChangeId::Default, own("b")]);
-        assert!(plan.locked(&ChangeId::Script, &ticked));
-        assert_eq!(plan.toggle(&ticked, &ChangeId::Script, false), ticked);
-        assert!(!plan.locked(&ChangeId::Script, &[ChangeId::Script]));
+        // Setup: the default command, not the per-instance alternatives.
+        assert_eq!(ids(&plan.clone().all()), [ChangeId::Script, ChangeId::Default, own("b")]);
+        // One instance only, plus the script it needs.
+        assert_eq!(ids(&plan.clone().pick(|id| *id == adopt("a"))), [ChangeId::Script, adopt("a")]);
+        assert_eq!(ids(&plan.clone().pick(|id| *id == ChangeId::Script)), [ChangeId::Script]);
+        assert!(plan.clone().pick(|_| false).changes.is_empty());
 
         // Once everything is done, nothing is pending.
-        let report = apply(home.path(), &plan, &plan.all());
+        let report = apply(home.path(), &plan.all());
         assert_eq!(report.failed(), 0);
         assert!(super::plan(home.path()).changes.is_empty());
     }
@@ -891,8 +862,7 @@ mod tests {
         let wrapper = home.path().join(".local/bin/prism-sandbox");
         let command = command(&home);
 
-        let plan = plan(home.path());
-        let report = apply(home.path(), &plan, &plan.all());
+        let report = apply(home.path(), &plan(home.path()).all());
 
         assert_eq!(fs::read_to_string(&wrapper).unwrap(), WRAPPER);
         assert_eq!(fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777, 0o755);
@@ -906,7 +876,7 @@ mod tests {
         assert!(
             !home.path().join(".local/share/PrismLauncher/instances/inherits/instance.cfg.prism-sandbox.bak").exists()
         );
-        assert_eq!((report.changed(), report.failed(), report.untouched), (3, 0, 1));
+        assert_eq!((report.changed(), report.failed()), (3, 0));
         let status = Prism::read(home.path());
         assert_eq!(status.instances.iter().map(|i| i.guard.clone()).collect::<Vec<_>>(), [Guard::Global, Guard::Own]);
     }
@@ -921,7 +891,7 @@ mod tests {
         assert_eq!(change.copied, [(PRE, "\"echo \\\"hi\\\", there\"".to_owned())]);
         assert!(change.effect.contains("Later edits"));
 
-        let report = apply(home.path(), &plan, &plan.for_instance("a"));
+        let report = apply(home.path(), &plan.pick(|id| *id == adopt("a")));
         let after = read(&home, "instances/a/instance.cfg");
         assert_eq!(
             after,
@@ -948,8 +918,7 @@ mod tests {
     fn undo_puts_back_the_exact_old_lines_and_skips_files_edited_since() {
         let quoted = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\"mangohud, --dlsym\"\r\nname=Q\r\n";
         let home = home(GLOBAL, &[("q", quoted)]);
-        let plan = plan(home.path());
-        let report = apply(home.path(), &plan, &plan.all());
+        let report = apply(home.path(), &plan(home.path()).all());
         assert_eq!(report.undo.len(), 2);
 
         // The user edits Prism's file after the run: undo must not clobber it.
@@ -976,10 +945,10 @@ mod tests {
         let flags = ChangeId::MoveFlags("f".into());
         assert_eq!(ids(&plan), [ChangeId::Script, ChangeId::Default, flags.clone()]);
         assert_eq!(
-            plan.moves(&plan.all()),
+            plan.moves().cloned().collect::<Vec<_>>(),
             [("g".into(), Options::new(false, true, false)), ("f".into(), Options::new(true, false, true))]
         );
-        apply(home.path(), &plan, &[flags]);
+        apply(home.path(), &plan.pick(|id| *id == flags));
         assert_eq!(read(&home, "instances/f/instance.cfg"), flagged.replace("WRAPPER --keep-saves --audio", &command));
     }
 
@@ -987,8 +956,7 @@ mod tests {
     fn apply_twice_changes_nothing_and_keeps_the_first_backup() {
         let own_cfg = "OverrideCommands=true\nWrapperCommand=mangohud\n";
         let home = home(GLOBAL, &[("own", own_cfg)]);
-        let plan = plan(home.path());
-        apply(home.path(), &plan, &plan.all());
+        apply(home.path(), &plan(home.path()).all());
         assert!(super::plan(home.path()).changes.is_empty());
 
         // A later change by the user is planned again, but the backup still holds the original.
@@ -999,7 +967,7 @@ mod tests {
         .unwrap();
         let again = super::plan(home.path());
         assert_eq!(ids(&again), [ChangeId::Default]);
-        apply(home.path(), &again, &again.all());
+        apply(home.path(), &again.all());
         assert_eq!(read(&home, "prismlauncher.cfg.prism-sandbox.bak"), GLOBAL);
         assert_eq!(read(&home, "instances/own/instance.cfg.prism-sandbox.bak"), own_cfg);
     }
