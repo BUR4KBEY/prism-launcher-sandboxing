@@ -10,9 +10,11 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import stat
@@ -20,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 # Advanced access is deliberately a closed vocabulary. These names map to
 # concrete grants below; configuration never contributes Bubblewrap arguments.
@@ -301,7 +304,7 @@ def directory(path):
 # Settings the game may keep. Each holds data the game or a mod reads, never
 # code that Java or Prism loads: a mod can break its own instance through
 # them, not reach the rest of the computer. mods/, kubejs/ and the like stay
-# disposable because the first launch of a new version runs without the sandbox.
+# disposable because the user can launch the same instance without the sandbox.
 KEPT_FILES = {'options.txt', 'optionsof.txt', 'optionsshaders.txt', 'servers.dat'}
 
 
@@ -331,21 +334,31 @@ def keep_settings(upper, game):
                 print(f'Game setting {relative} was not saved: {error}', file=sys.stderr)
 
 
-def copy_setting(source, game, relative):
-    flags = os.O_RDONLY | os.O_NOFOLLOW
-    folder = os.open(game, flags | os.O_DIRECTORY)
+def open_folder(root, parts, create=False):
+    # A linked folder on the way fails with ELOOP or ENOTDIR.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    folder = os.open(root, flags)
     try:
-        with open(source, 'rb', opener=lambda path, _: os.open(path, flags)) as stream:
-            mode = os.fstat(stream.fileno()).st_mode
-            # A linked folder in the instance fails here with ELOOP or ENOTDIR.
-            for part in relative.parts[:-1]:
+        for part in parts:
+            if create:
                 try:
                     os.mkdir(part, 0o755, dir_fd=folder)
                 except FileExistsError:
                     pass
-                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=folder)
-                os.close(folder)
-                folder = child
+            child = os.open(part, flags, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        return folder
+    except BaseException:
+        os.close(folder)
+        raise
+
+
+def copy_setting(source, game, relative):
+    with open(source, 'rb', opener=lambda path, _: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        folder = open_folder(game, relative.parts[:-1], create=True)
+        try:
             # A new file renamed into place replaces a link instead of writing through it.
             temporary = f'.{relative.name}.prism-sandbox'
             write = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
@@ -358,8 +371,150 @@ def copy_setting(source, game, relative):
             except BaseException:
                 os.unlink(temporary, dir_fd=folder)
                 raise
+        finally:
+            os.close(folder)
+
+
+LOADERS = {'net.neoforged': 'NeoForge', 'net.minecraftforge': 'Forge'}
+FORGE_WRAPPER = 'io.github.zekerzhayard.forgewrapper.installer.Main'
+# One part of a Maven coordinate, safe as a file name: no slash, no "..", and
+# no leading dot or dash.
+COORDINATE_PART = re.compile(r'[0-9A-Za-z]+(?:[._+-][0-9A-Za-z]+)*')
+# The only client step of a supported NeoForge installer. It needs no network.
+INSTALL_STEP = ['--task', 'PROCESS_MINECRAFT_JAR', '--no-mod-manifest', '--input', '{MINECRAFT_JAR}',
+                '--output', '{PATCHED}', '--extract-libraries-to', '{ROOT}/libraries/',
+                '--apply-patches', '{BINPATCH}']
+
+
+def coordinate_part(value):
+    if type(value) is not str or len(value) > 100 or not COORDINATE_PART.fullmatch(value):
+        raise ValueError(f'unexpected version or library name: {value!r}')
+    return value
+
+
+def artifact_path(coordinate):
+    group, name, version, *classifier = map(coordinate_part, coordinate.split(':'))
+    return Path(*group.split('.'), name, version, '-'.join((name, version, *classifier)) + '.jar')
+
+
+def mod_loader(instance):
+    # Prism sends the game arguments over stdin, so the loader version is only
+    # known from the instance. An imported pack controls this file.
+    try:
+        for component in json.loads((instance / 'mmc-pack.json').read_bytes())['components']:
+            if component['uid'] in LOADERS and not component.get('disabled'):
+                return component['uid'], component.get('version')
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        pass  # Prism could not have read a loader from it either.
+    return None
+
+
+def install_loader(prism, instance, java):
+    # NeoForge's installer adds a patched Minecraft jar to the shared libraries/,
+    # which the game sandbox mounts read-only. Create a missing jar here, away
+    # from the pack's mods, files, Java arguments and grants.
+    found = mod_loader(instance)
+    if not found:
+        return
+    uid, version = found
+    libraries = prism / 'libraries'
+    try:
+        meta = json.loads((prism / 'meta' / uid / f'{coordinate_part(version)}.json').read_bytes())
+        if meta['mainClass'] != FORGE_WRAPPER:
+            return
+        sums = {library['name']: library['downloads']['artifact']['sha1'] for library in meta['mavenFiles']}
+        installer = next(name for name in sums if name.endswith(':installer'))
+        with zipfile.ZipFile(libraries / artifact_path(installer)) as archive:
+            if archive.getinfo('install_profile.json').file_size > 1 << 20:
+                raise ValueError('oversized install profile')
+            profile = json.loads(archive.read('install_profile.json'))
+        patched = profile['data']['PATCHED']['client'].removeprefix('[').removesuffix(']')
+        output = artifact_path(patched)
+        if os.path.lexists(libraries / output):
+            return
+        step, *others = (step for step in profile['processors'] if 'client' in step.get('sides', ['client']))
+        if (others or patched != f'net.neoforged:minecraft-client-patched:{version}'
+                or step['args'] != INSTALL_STEP or step['classpath'] != [step['jar']]
+                or profile['data']['BINPATCH']['client'] != '/data/client.lzma'):
+            raise ValueError('unsupported install steps')
+        tool = step['jar']
+        minecraft = json.loads((prism / 'meta/net.minecraft' / f'{coordinate_part(profile["minecraft"])}.json')
+                               .read_bytes())['mainJar']
+        sums[minecraft['name']] = minecraft['downloads']['artifact']['sha1']
+        inputs = {name: (libraries / artifact_path(name), sums[name]) for name in (installer, tool, minecraft['name'])}
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration, zipfile.BadZipFile) as error:
+        name = LOADERS[uid]
+        print(f'Cannot prepare {name} {version!r} in the sandbox ({error!r}). If this is its first launch, the game '
+              f'will fail to start. To install it, create an empty instance with the same Minecraft and {name} '
+              'versions, disable the wrapper for it and launch it once. Then launch this pack with the wrapper on.',
+              file=sys.stderr)
+        return
+
+    print(f'First launch of NeoForge {version}: running its installer in a separate sandbox. This takes a moment.',
+          file=sys.stderr)
+    try:
+        # A pack can make Prism download its own file to any path in libraries/.
+        # Prism's meta/ holds the official checksums and no pack content.
+        for path, expected in inputs.values():
+            with open(path, 'rb') as stream:
+                if hashlib.file_digest(stream, 'sha1').hexdigest() != expected:
+                    raise SystemExit(f'{path} is not the official file, so the game was not started. '
+                                     'Delete it and launch again: Prism downloads it again.')
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='prism-install-') as folder:
+            upper, work, patches = (Path(folder, name) for name in ('upper', 'work', 'client.lzma'))
+            upper.mkdir()
+            work.mkdir()
+            with zipfile.ZipFile(inputs[installer][0]) as archive:
+                patches.write_bytes(archive.read('data/client.lzma'))
+            values = {'{MINECRAFT_JAR}': str(inputs[minecraft['name']][0]), '{PATCHED}': str(libraries / output),
+                      '{ROOT}/libraries/': f'{libraries}/', '{BINPATCH}': '/run/game/client.lzma'}
+            runtime = directory(java.parent.parent)
+            # The second --dev hides the GPU nodes of the base sandbox.
+            cmd = base_sandbox() + ['--dev', '/dev', '--ro-bind', runtime, runtime,
+                                    '--overlay-src', directory(libraries), '--overlay', str(upper), str(work), str(libraries),
+                                    '--ro-bind', str(patches), '/run/game/client.lzma',
+                                    '--', str(java), '-jar', str(inputs[tool][0]),
+                                    *(values.get(arg, arg) for arg in INSTALL_STEP)]
+            result = run_sandboxed(cmd, (), (), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors='replace')
+            if result.returncode:
+                raise SystemExit(f'The NeoForge installer failed (exit {result.returncode}), '
+                                 f'the game was not started:\n{result.stdout.rstrip()}')
+            add_library(upper, libraries, output)
+    except (OSError, ValueError, LookupError, zipfile.BadZipFile) as error:
+        raise SystemExit(f'Cannot install NeoForge {version}, the game was not started: {error!r}')
+
+
+def add_library(upper, libraries, relative):
+    # Take one regular file from the untrusted overlay layer. O_NONBLOCK keeps a
+    # named pipe from blocking the open.
+    source = open_folder(upper, relative.parts[:-1])
+    try:
+        read = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
     finally:
-        os.close(folder)
+        os.close(source)
+    with os.fdopen(read, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(read).st_mode):
+            raise ValueError(f'the installer did not create a regular file: {relative}')
+        folder = open_folder(libraries, relative.parts[:-1], create=True)
+        try:
+            # A random name, because another instance may install the same version now.
+            temporary = f'.{relative.name}.{os.urandom(8).hex()}'
+            write = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder)
+            try:
+                with os.fdopen(write, 'wb') as target:
+                    while chunk := stream.read(1 << 20):
+                        target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                # Unlike a rename, a hard link never replaces an existing file.
+                os.link(temporary, relative.name, src_dir_fd=folder, dst_dir_fd=folder)
+            except FileExistsError:
+                pass  # The other instance finished first. Keep its file.
+            finally:
+                os.unlink(temporary, dir_fd=folder)
+        finally:
+            os.close(folder)
 
 
 def base_sandbox(allow=(), online=False):
@@ -554,6 +709,7 @@ def main():
         saves.mkdir()  # A new instance has none until the game first saves.
     if args.keep_saves or saves.is_symlink():
         directory(saves)
+    install_loader(prism, instance, java)
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
     if args.audio and not (runtime / 'pulse/native').is_socket():
         print('No PulseAudio socket found: the game starts without sound.', file=sys.stderr)
