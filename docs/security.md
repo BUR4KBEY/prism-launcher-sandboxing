@@ -16,7 +16,8 @@ only the files it needs:
   - everything under `config/`: mod settings, including the chosen shader pack in `oculus.properties` or `iris.properties`
   - `shaderpacks/*.txt`, each shader pack's options
 
-  It copies only plain files. It does not follow links on either side, so a mod cannot copy a host file into the instance or write through a link to one. Deleted settings are not deleted on the host. Code folders such as `mods/` and `kubejs/` never persist, because the first launch of a new version runs without the sandbox. If the game is killed instead of quit, that session's settings are lost. After the circuit breaker fires, nothing is copied back.
+  It copies only plain files. It does not follow links on either side, so a mod cannot copy a host file into the instance or write through a link to one. Deleted settings are not deleted on the host. Code folders such as `mods/` and `kubejs/` never persist, because you can launch the same instance without the sandbox. If the game is killed instead of quit, that session's settings are lost. After the circuit breaker fires, nothing is copied back.
+- A new NeoForge version adds one patched Minecraft jar to the shared libraries before the game starts. Its installer step runs in its own sandbox with no network, display, sound, instance files or access you granted to the pack. The wrapper first compares the files it runs with the checksums in Prism's `meta/` folder, then copies only that jar out and never replaces an existing file.
 - Only this instance's `saves/` directory is writable. With **Temporary** worlds, saves are empty and disposable instead.
 - The game shares the host network. With **Offline** there is no network at all.
 - There is no D-Bus socket and the environment is cleared. A mod cannot reach your session bus or read your environment variables.
