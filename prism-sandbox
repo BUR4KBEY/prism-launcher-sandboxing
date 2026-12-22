@@ -589,9 +589,17 @@ def base_sandbox(allow=(), online=False):
 # the input focus. GLFW grabs the mouse and turns on raw motion only while its
 # window has the focus, so without this the camera barely turns. It also sets a
 # normal arrow on the root window; X's default root cursor is an "X".
+#
+# It also makes Xwayland lock the pointer during play. A rootful Xwayland locks
+# it only when a client warps the pointer while the cursor is hidden. GLFW warps
+# just before it hides the cursor, so the pointer stays unlocked and drifts to
+# the screen edge. A warp by zero pixels after each cursor change locks it. While
+# the cursor is visible the warp does nothing, and Xwayland unlocks the pointer
+# when the cursor returns.
 FOCUS_HELPER = '''
 import ctypes
 x = ctypes.CDLL('libX11.so.6')
+xfixes = ctypes.CDLL('libXfixes.so.3')
 x.XOpenDisplay.restype = ctypes.c_void_p
 x.XOpenDisplay.argtypes = [ctypes.c_char_p]
 x.XDefaultRootWindow.restype = ctypes.c_ulong
@@ -603,6 +611,10 @@ x.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
 x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 x.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
 x.XFlush.argtypes = [ctypes.c_void_p]
+x.XWarpPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                           ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+xfixes.XFixesQueryExtension.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+xfixes.XFixesSelectCursorInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
 # A window can unmap before the focus request arrives. Ignore that BadMatch.
 ignore = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda display, error: 0)
 x.XSetErrorHandler(ignore)
@@ -612,12 +624,20 @@ if not display:
 root = x.XDefaultRootWindow(display)
 x.XDefineCursor(display, root, x.XCreateFontCursor(display, 68))  # XC_left_ptr
 x.XSelectInput(display, root, 1 << 19)  # SubstructureNotifyMask
+xfixes_event, xfixes_error = ctypes.c_int(), ctypes.c_int()
+if not xfixes.XFixesQueryExtension(display, ctypes.byref(xfixes_event), ctypes.byref(xfixes_error)):
+    raise SystemExit('focus helper needs the XFixes extension')
+xfixes.XFixesSelectCursorInput(display, root, 1)  # XFixesDisplayCursorNotifyMask
 x.XFlush(display)
 event = (ctypes.c_long * 24)()
 while True:
     x.XNextEvent(display, event)
-    if event[0] & 0xffffffff == 19:  # MapNotify; XMapEvent.window is the sixth long
+    kind = event[0] & 0xffffffff
+    if kind == 19:  # MapNotify; XMapEvent.window is the sixth long
         x.XSetInputFocus(display, event[5], 2, 0)  # RevertToParent, CurrentTime
+        x.XFlush(display)
+    elif kind == xfixes_event.value + 1:  # XFixesCursorNotify
+        x.XWarpPointer(display, 0, 0, 0, 0, 0, 0, 0, 0)
         x.XFlush(display)
 '''
 
