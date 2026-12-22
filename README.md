@@ -169,7 +169,7 @@ flowchart LR
 This is a young project. Expect rough edges:
 
 - The GPU setup is tested only on an NVIDIA RTX 4070 Ti SUPER with the proprietary driver.
-- A full All the Mods 10 launch with the current system call filter has not been tested.
+- Testing isn't finished. For example, a full All the Mods 10 launch with the current system call filter has not been tested. [You can help](#contributing).
 - The game picks up your monitor's resolution only on Hyprland. Other compositors stretch a 640×480 screen.
 - Turn on fullscreen once in the game's video settings. The private X server has no window manager to do it for you.
 - Add resource packs and shaders through Prism. Files added from inside the game are discarded.
@@ -177,7 +177,11 @@ This is a young project. Expect rough edges:
 
 ## Contributing
 
-Bug reports are welcome, especially from AMD and Intel GPUs and from other compositors. Include your GPU, driver, compositor and the Prism console output, with any tokens removed.
+The most useful thing you can do is play your packs in the sandbox and report what happens. Big modpacks, AMD and Intel GPUs, and compositors other than Hyprland need testing most.
+
+[Open an issue](https://github.com/BUR4KBEY/prism-launcher-sandboxing/issues) with the pack, your GPU, driver, compositor and the Prism console output, with any tokens removed. Reports that a pack works help too. Pull requests are welcome.
+
+Found a way out of the sandbox? Don't open an issue. Follow [SECURITY.md](SECURITY.md) to report it privately.
 
 Before changing the app, read [DESIGN.md](DESIGN.md) and [SPEC.md](SPEC.md). [docs/testing.md](docs/testing.md) explains how to test the sandbox and publish a release.
 
