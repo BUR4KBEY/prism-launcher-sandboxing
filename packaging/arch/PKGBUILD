@@ -1,7 +1,7 @@
 # Builds the checkout this file lives in. Run `makepkg -si` from this directory.
 # The AUR package is generated from the lines below by ../aur/pkgbuild.sh.
 pkgname=prism-sandbox
-pkgver=0.7.0 # keep in step with prism-sandbox-gui/Cargo.toml
+pkgver=0.7.1 # keep in step with prism-sandbox-gui/Cargo.toml
 pkgrel=1
 pkgdesc='Bubblewrap sandbox for Prism Launcher, with a settings app'
 arch=('x86_64')
