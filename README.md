@@ -55,11 +55,13 @@ You need:
 - Linux 6.12 or later, with Landlock enabled
 - Prism's data in `~/.local/share/PrismLauncher`, using a Java version that Prism downloaded
 
-Download `prism-sandbox-*.pkg.tar.zst` from the [latest release](https://github.com/BUR4KBEY/prism-launcher-sandboxing/releases/latest), then install it:
+Install [`prism-sandbox-bin`](https://aur.archlinux.org/packages/prism-sandbox-bin) from the AUR, for example with `yay`:
 
 ```sh
-sudo pacman -U ./prism-sandbox-*.pkg.tar.zst
+yay -S prism-sandbox-bin
 ```
+
+Or download `prism-sandbox-*.pkg.tar.zst` from the [latest release](https://github.com/BUR4KBEY/prism-launcher-sandboxing/releases/latest) and run `sudo pacman -U` on it. The AUR package installs the same files.
 
 Then:
 
@@ -67,7 +69,7 @@ Then:
 2. Press **Protect … packs…**, or **Set up the sandbox…** if you have no packs yet.
 3. Check the changes and confirm. Nothing is written before that, and **Undo** restores Prism's previous commands.
 
-Launch your packs from Prism as usual.
+Launch your packs from Prism as usual. Package updates include the sandbox script. If you used v0.6.0 or earlier, open the app after updating and press **Update the sandbox…** once to turn this on.
 
 > [!NOTE]
 > The first launch of a new Minecraft or loader version fails in the sandbox, because its installer writes to Prism's read-only `libraries/`. Launch that version once **without mods** and without the sandbox, then turn the sandbox on.
@@ -113,11 +115,11 @@ You can also use the wrapper script [without the app](docs/guide.md#by-hand).
 Turn the sandbox off for your packs in the app and clear the wrapper command in Prism under **Settings > Custom Commands**. Then run:
 
 ```sh
-sudo pacman -R prism-sandbox
+sudo pacman -R prism-sandbox-bin # prism-sandbox if you didn't use the AUR
 rm ~/.local/bin/prism-sandbox
 ```
 
-If Prism still points at the deleted script, those packs won't launch.
+If Prism still points at the script once the package is gone, those packs won't launch.
 
 </details>
 
