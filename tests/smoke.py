@@ -6,6 +6,7 @@ Run: python3 tests/smoke.py
 """
 
 from itertools import product
+import json
 import os
 from pathlib import Path
 import signal
@@ -106,7 +107,8 @@ def breaker():
         weak = home / 'weak-wrapper'
         weak.write_text(source.replace("'--clearenv',", ''))
         weak.chmod(0o700)
-        env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(instance / 'minecraft'))
+        env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'), INST_DIR=str(instance),
+                   INST_MC_DIR=str(instance / 'minecraft'))
         for wrapper, call, code, message, started in ((weak, 'none', 1, 'self-check failed', False),
                                                       (WRAPPER, 'ptrace', 128 + signal.SIGSYS, 'CIRCUIT BREAKER', True)):
             result = subprocess.run([wrapper, java, call], env=env, stdin=subprocess.DEVNULL,
@@ -133,6 +135,10 @@ def run(keep, online, audio, tcp_port, abstract):
             file.touch()
         java.write_text(PROBE)
         java.chmod(0o700)
+        # Without an entry the wrapper grants all three.
+        config = home / '.config/prism-sandbox/instances.json'
+        config.parent.mkdir()
+        config.write_text(json.dumps({instance.name: dict(keep_saves=keep, online=online, audio=audio)}))
 
         def snapshot():
             files = {}
@@ -151,13 +157,13 @@ def run(keep, online, audio, tcp_port, abstract):
             expected[(game / path).relative_to(home)] = content
         if keep:
             expected[(game / 'saves/new').relative_to(home)] = b'saved'
-        env = dict(os.environ, HOME=tmp, INST_DIR=str(instance), INST_MC_DIR=str(game), SECRET_PROBE='marker')
-        flags = [flag for flag, on in (('--keep-saves', keep), ('--online', online), ('--audio', audio)) if on]
+        env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'), INST_DIR=str(instance),
+                   INST_MC_DIR=str(game), SECRET_PROBE='marker')
         result = subprocess.run(
-            [WRAPPER, *flags, java, str(int(keep)), str(int(online)), str(int(audio)),
+            [WRAPPER, java, str(int(keep)), str(int(online)), str(int(audio)),
              str(tcp_port), abstract, os.environ.get('DISPLAY', ':0'), os.readlink('/proc/self/ns/pid')],
             env=env, input='stdin preserved\n', text=True, capture_output=True, timeout=60)
-        print(flags or ['(defaults)'], 'exit', result.returncode)
+        print(dict(keep_saves=keep, online=online, audio=audio), 'exit', result.returncode)
         print(result.stdout, end='')
         if result.returncode:
             print(result.stderr, file=sys.stderr)

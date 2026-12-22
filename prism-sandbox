@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """Prism Launcher wrapper for Arch Linux x86-64.
 
-Default: no network, no audio, no existing worlds, and every game write except
-settings is discarded on exit. Use it as Prism's "Wrapper command".
+An instance without an entry in instances.json keeps its worlds and gets network
+and audio. Every other game write except settings is discarded on exit. Use it as
+Prism's "Wrapper command".
 """
 
 import argparse
@@ -30,6 +31,9 @@ ALLOW_KEYS = frozenset({
     'host_cgroup',
 })
 FLAGS = {'keep_saves', 'online', 'audio'}
+# For instances without an entry. The settings app looks for this name to tell
+# this script from older ones, which gave such instances nothing.
+DEFAULT_ACCESS = dict.fromkeys(FLAGS, True)
 HOST_NAMESPACES = ('pid', 'ipc', 'uts', 'cgroup')
 FORBIDDEN_ROOTS = {'dev', 'proc', 'sys', 'run', 'etc', 'usr', 'bin', 'sbin', 'lib', 'lib64'}
 
@@ -477,7 +481,7 @@ def instance_options(name):
     try:
         raw = config.read_text()
     except FileNotFoundError:
-        return {}
+        return DEFAULT_ACCESS
     except (OSError, ValueError) as error:
         raise SystemExit(f'Cannot read sandbox settings {config}: {error}')
     try:
@@ -488,7 +492,7 @@ def instance_options(name):
         for entry in data.values():
             validate_policy(entry, prism)
         # A detached drive belonging to another instance must not block this one.
-        selected = data.get(name, {})
+        selected = data.get(name, DEFAULT_ACCESS)
         for mount in selected.get('mounts', []):
             os.close(open_mount(Path(mount['path'])))
         return selected
@@ -546,9 +550,14 @@ def main():
     allow = set(policy.get('allow', ()))
     directory(game)
     saves = game / 'saves'
+    if args.keep_saves and not os.path.lexists(saves):
+        saves.mkdir()  # A new instance has none until the game first saves.
     if args.keep_saves or saves.is_symlink():
         directory(saves)
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+    if args.audio and not (runtime / 'pulse/native').is_socket():
+        print('No PulseAudio socket found: the game starts without sound.', file=sys.stderr)
+        args.audio = False
     wayland = runtime / os.environ['WAYLAND_DISPLAY']
 
     grants = file_grants(allow, prism, instance, policy.get('mounts', ()))
