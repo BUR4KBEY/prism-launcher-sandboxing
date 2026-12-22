@@ -59,7 +59,8 @@ fn expected<'a>(manifest: &'a str, name: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other(format!("Missing SHA-256 for {name}")))
 }
 
-fn release() -> io::Result<PathBuf> {
+/// The package's data directory, next to this executable's `bin`.
+pub fn release() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(exe
         .parent()

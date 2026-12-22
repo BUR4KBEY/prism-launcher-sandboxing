@@ -579,7 +579,14 @@ impl App {
             Installed::Outdated => Some((
                 "Sandbox script doesn’t match this app",
                 format!(
-                    "The SHA-256 of {wrapper} differs. It’s from another version, or something changed it. Updating keeps each pack’s access."
+                    "The SHA-256 of {wrapper} differs. It’s from another version, or something changed it. If you just updated the app, restart it first. Updating keeps each pack’s access."
+                ),
+                "Update the sandbox…",
+            )),
+            Installed::Copied => Some((
+                "Sandbox script won’t update by itself",
+                format!(
+                    "{wrapper} is a copy. Update it once to link it to the installed package. From then on, package updates include it."
                 ),
                 "Update the sandbox…",
             )),
@@ -1347,7 +1354,7 @@ impl App {
                     divider(), heading("Release verification · SHA-256"),
                     checksum(self.integrity.app_ok, self.integrity.app.clone()),
                     checksum(self.integrity.plugin_ok, self.integrity.plugin.clone()),
-                    checksum(self.prism.installed == Installed::Current, match &self.prism.script_sha {
+                    checksum(matches!(self.prism.installed, Installed::Current | Installed::Copied), match &self.prism.script_sha {
                         Some(sha) => format!("Sandbox script · {sha}"),
                         None => "Sandbox script · not installed".into(),
                     }),

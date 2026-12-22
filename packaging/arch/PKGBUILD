@@ -1,5 +1,5 @@
-# Builds the checkout this file lives in: the repository is private, so there
-# is no source tarball to download. Run `makepkg -si` from this directory.
+# Builds the checkout this file lives in. Run `makepkg -si` from this directory.
+# The AUR package is generated from the lines below by ../aur/pkgbuild.sh.
 pkgname=prism-sandbox
 pkgver=0.6.0 # keep in step with prism-sandbox-gui/Cargo.toml
 pkgrel=1
@@ -32,6 +32,8 @@ package() {
   install -Dm755 "$CARGO_TARGET_DIR/release/prism-sandbox-gui" "$pkgdir/usr/bin/prism-sandbox-gui"
   local data="$pkgdir/usr/share/$pkgname"
   install -Dm644 "$startdir/../../sandbox-check-mod/build/libs/sandboxcheck.jar" "$data/sandboxcheck.jar"
+  # The app links ~/.local/bin/prism-sandbox here, so package updates reach it.
+  install -Dm755 ../prism-sandbox "$data/prism-sandbox"
   (cd "$pkgdir/usr/bin" && sha256sum prism-sandbox-gui) > "$data/SHA256SUMS"
   (cd "$data" && sha256sum sandboxcheck.jar) >> "$data/SHA256SUMS"
   install -Dm644 "$startdir/prism-sandbox.desktop" "$pkgdir/usr/share/applications/prism-sandbox.desktop"
