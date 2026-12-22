@@ -111,9 +111,16 @@ the app quits:
 ![The result of the change, with Undo](settings-app-result.png)
 
 Whenever it opens or gets focus, the app checks the installed script against its
-own copy. If they differ, for example after an app update, every page offers
-**Update the sandbox…**, which replaces only the script. The check is the app's:
-launching a game from Prism doesn't repeat it.
+own copy. If they differ, every page offers **Update the sandbox…**, which
+replaces only the script. The check is the app's: launching a game from Prism
+doesn't repeat it.
+
+With the Arch or AUR package, `~/.local/bin/prism-sandbox` is a link to the
+script in the package, so package updates include it. Up to v0.6.0 the app
+installed a copy; **Update the sandbox…** replaces it with the link. If the app
+was open during a package update, restart it. An app built with `cargo install`
+has no package to link to, so it installs a copy and offers the button after
+each app update.
 
 Up to v0.5.0, a pack without saved choices had temporary worlds, no network and
 no sound. When the app updates such a script, it first saves that access for the
