@@ -3,6 +3,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -22,10 +23,15 @@ class InstanceOptionsTest(unittest.TestCase):
         self.config = Path(folder.name) / 'prism-sandbox/instances.json'
         self.config.parent.mkdir()
 
-    def test_missing_file_and_unknown_instance_grant_nothing(self):
-        self.assertEqual(wrapper.instance_options('ATM10'), {})
+    def test_missing_file_and_unknown_instance_get_the_default_access(self):
+        default = {'keep_saves': True, 'online': True, 'audio': True}
+        self.assertEqual(wrapper.instance_options('ATM10'), default)
         self.config.write_text('{}')
-        self.assertEqual(wrapper.instance_options('ATM10'), {})
+        self.assertEqual(wrapper.instance_options('ATM10'), default)
+        # Another instance's entry says nothing about this one.
+        self.config.write_text(json.dumps({'Other': dict.fromkeys(default, False)}))
+        self.assertEqual(wrapper.instance_options('ATM10'), default)
+        self.assertEqual(wrapper.instance_options('Other'), dict.fromkeys(default, False))
 
     def test_reads_the_instance_entry(self):
         entry = {'keep_saves': True, 'online': False, 'audio': True}
@@ -111,6 +117,36 @@ class LaunchTest(unittest.TestCase):
         self.landlock = self.enterContext(mock.patch.object(wrapper, 'isolate_abstract_sockets'))
         self.process = self.enterContext(mock.patch.object(wrapper.subprocess, 'run'))
         self.process.return_value.returncode = 0
+        (self.home / 'pulse').mkdir()
+        self.pulse = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.pulse.bind(str(self.home / 'pulse/native'))
+
+    def test_a_new_instance_without_settings_or_saves_starts_with_the_default_access(self):
+        (self.game / 'saves').rmdir()
+        with mock.patch('sys.argv', ['prism-sandbox', str(self.java)]):
+            self.assertEqual(wrapper.main(), 0)
+        cmd = self.process.call_args.args[0]
+        self.assertEqual(cmd[cmd.index('PRISM_SANDBOX_MODE') + 1], 'keep-saves+online+audio')
+        self.assertEqual(cmd[cmd.index(str(self.game / 'saves')) - 1], '--bind')
+        self.assertTrue((self.game / 'saves').is_dir())
+        self.assertNotIn(str(self.home / '.ssh'), cmd)
+
+    def test_without_a_sound_server_the_game_starts_silent(self):
+        (self.home / 'pulse/native').unlink()
+        with mock.patch('sys.argv', ['prism-sandbox', str(self.java)]), mock.patch('sys.stderr'):
+            self.assertEqual(wrapper.main(), 0)
+        cmd = self.process.call_args.args[0]
+        self.assertEqual(cmd[cmd.index('PRISM_SANDBOX_MODE') + 1], 'keep-saves+online')
+        self.assertNotIn('/run/game/pulse/native', cmd)
+
+    def test_a_linked_saves_folder_is_refused(self):
+        (self.game / 'saves').rmdir()
+        for target in (self.home / 'Documents', self.home / 'missing'):
+            (self.game / 'saves').symlink_to(target)
+            with mock.patch('sys.argv', ['prism-sandbox', str(self.java)]), self.assertRaises(SystemExit):
+                wrapper.main()
+            (self.game / 'saves').unlink()
+        self.assertFalse((self.home / 'missing').exists())
 
     def launch(self, allow, mounts=(), flags=()):
         policy = dict(keep_saves=False, online=False, audio=True, allow=allow, mounts=mounts)
