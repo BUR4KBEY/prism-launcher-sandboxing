@@ -80,7 +80,7 @@ Launch your packs from Prism as usual. Package updates include the sandbox scrip
 Releases after v0.4.0 have a Sigstore attestation. Download the package, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into an empty folder, install [cosign](https://github.com/sigstore/cosign), and set `tag` to the release you downloaded:
 
 ```sh
-tag=v0.6.0
+tag=v0.7.0
 repo=BUR4KBEY/prism-launcher-sandboxing
 cosign verify-blob-attestation --type custom --bundle SHA256SUMS.sigstore.json \
   --certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag" \
