@@ -2,7 +2,7 @@
 
 ## Report a vulnerability
 
-Email [hi@burakbey.dev](mailto:hi@burakbey.dev). Please don't open a public issue or pull request for a sandbox escape before there is a fix.
+Email [gh-vulnerability-report@burakbey.dev](mailto:gh-vulnerability-report@burakbey.dev). Please don't open a public issue or pull request for a sandbox escape before there is a fix.
 
 Include what you can of:
 
