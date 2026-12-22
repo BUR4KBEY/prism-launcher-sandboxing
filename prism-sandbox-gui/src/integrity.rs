@@ -18,11 +18,29 @@ const APP: &str = "prism-sandbox-gui";
 #[derive(Default, Serialize)]
 pub struct Status {
     pub app: String,
+    pub app_ok: bool,
+    /// The JAR bundled with the app.
     pub plugin: String,
+    pub plugin_ok: bool,
+    /// A `sandboxcheck.jar` is in the instance's mods folder.
     pub installed: bool,
+    /// It is there, but it is not the bundled one.
+    pub mismatch: bool,
     pub verified: bool,
     pub available: bool,
+    pub requirement: Option<&'static str>,
     pub warning: Option<String>,
+}
+
+impl Status {
+    /// Why SandboxCheck can't be switched on or off here.
+    pub fn refusal(&self) -> &str {
+        self.warning.as_deref().or(self.requirement).unwrap_or(&self.plugin)
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn digest(mut file: File) -> io::Result<String> {
@@ -99,13 +117,18 @@ fn inspect_package(home: &Path, folder: Option<&str>, package: &Path, executable
         digest(File::open(executable)?)?
     };
     let sha = expected(&manifest, JAR)?;
-    let mut status =
-        Status { app: format!("App · {app}"), plugin: format!("SandboxCheck 1.0.0 · {sha}"), ..Status::default() };
+    let mut status = Status {
+        app_ok: app == expected(&manifest, APP)?,
+        app: format!("App · {app}"),
+        plugin_ok: jar_hash(&package.join(JAR)).is_ok_and(|actual| actual == sha),
+        plugin: format!("SandboxCheck 1.0.0 · {sha}"),
+        ..Status::default()
+    };
     let mut issues = Vec::new();
-    if app != expected(&manifest, APP)? {
+    if !status.app_ok {
         issues.push("App SHA-256 mismatch".to_string());
     }
-    if !jar_hash(&package.join(JAR)).is_ok_and(|actual| actual == sha) {
+    if !status.plugin_ok {
         issues.push("Bundled SandboxCheck missing or SHA-256 mismatch".to_string());
     }
     if let Some(folder) = folder {
@@ -116,14 +139,15 @@ fn inspect_package(home: &Path, folder: Option<&str>, package: &Path, executable
             Err(e) => issues.push(format!("Cannot verify {folder}/{JAR}: {e}")),
             Ok(actual) => {
                 status.installed = true;
-                if actual != sha {
-                    issues.push(format!("{folder}: SandboxCheck SHA-256 mismatch. Inspect the JAR manually."));
+                status.mismatch = actual != sha;
+                if status.mismatch {
+                    issues.push(format!("{folder}: SandboxCheck SHA-256 mismatch. Update or remove it in the app."));
                 }
             }
         }
         status.available = issues.is_empty() && (status.installed || compatible(home, folder));
         if !status.available && issues.is_empty() {
-            status.plugin = "Requires Minecraft 1.21.1 and NeoForge 21.1.x.".into();
+            status.requirement = Some("Requires Minecraft 1.21.1 and NeoForge 21.1.x.");
         }
     }
     status.verified = issues.is_empty();
@@ -145,42 +169,50 @@ pub fn inspect(home: &Path, folder: Option<&str>) -> Status {
     )
 }
 
-pub fn set_plugin(home: &Path, folder: &str, enabled: bool) -> Result<(), String> {
+/// `repair` allows replacing or deleting a JAR that is not the bundled one.
+/// Only pass it when the user asked for exactly that.
+pub fn set_plugin(home: &Path, folder: &str, enabled: bool, repair: bool) -> Result<(), String> {
     if let Some(block) = crate::prism::blocked(home, Path::new("/proc")) {
         return Err(crate::blocked_text(&block));
     }
     let status = inspect(home, Some(folder));
-    if !status.available {
-        return Err(status.warning.unwrap_or(status.plugin));
+    if !status.available && !(repair && status.mismatch) {
+        return Err(status.refusal().to_owned());
     }
-    if status.installed == enabled {
+    if status.installed == enabled && !repair {
         return Ok(());
     }
     let package = release().map_err(|e| e.to_string())?;
-    change(home, folder, enabled, &package).map_err(|e| format!("Cannot change SandboxCheck: {e}"))
+    change(home, folder, enabled, repair, &package).map_err(|e| format!("Cannot change SandboxCheck: {e}"))
 }
 
-fn change(home: &Path, folder: &str, enabled: bool, package: &Path) -> io::Result<()> {
+fn change(home: &Path, folder: &str, enabled: bool, repair: bool, package: &Path) -> io::Result<()> {
     let manifest = fs::read_to_string(package.join("SHA256SUMS"))?;
     let sha = expected(&manifest, JAR)?;
     let dir = mods(home, folder, enabled)?;
     let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let path = parent.join(JAR);
     match jar_hash(&path) {
-        Ok(actual) if actual != sha => Err(io::Error::other("Unrecognized JAR; refusing to replace or delete it")),
-        Ok(_) if !enabled => fs::remove_file(path),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound && enabled => {
-            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-            io::copy(&mut File::open(package.join(JAR))?, &mut temp)?;
-            if digest(temp.reopen()?)? != sha {
-                return Err(io::Error::other("Bundled SandboxCheck SHA-256 mismatch"));
-            }
-            temp.persist_noclobber(path)?;
-            Ok(())
+        Ok(actual) if actual != sha && !repair => {
+            return Err(io::Error::other("Unrecognized JAR; refusing to replace or delete it"));
         }
-        Err(e) => Err(e),
+        Ok(_) if !enabled => return fs::remove_file(path),
+        Ok(actual) if actual == sha => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound && enabled => {}
+        Err(e) => return Err(e),
     }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(&mut File::open(package.join(JAR))?, &mut temp)?;
+    if digest(temp.reopen()?)? != sha {
+        return Err(io::Error::other("Bundled SandboxCheck SHA-256 mismatch"));
+    }
+    if repair {
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -205,20 +237,35 @@ mod tests {
         assert!(!check().available);
         fs::write(pack.join("mmc-pack.json"),r#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}]}"#).unwrap();
         assert!(check().available);
-        change(home, "Test", true, home).unwrap();
-        assert!(check().installed);
-        change(home, "Test", false, home).unwrap();
+        change(home, "Test", true, false, home).unwrap();
+        assert!(check().installed && !check().mismatch);
+        change(home, "Test", false, false, home).unwrap();
         let installed = game.join("mods").join(JAR);
         assert!(!installed.exists());
         fs::write(&installed, "user file").unwrap();
         assert!(check().warning.unwrap().contains("SandboxCheck SHA-256 mismatch"));
-        assert!(change(home, "Test", false, home).is_err());
+        for enabled in [true, false] {
+            assert!(change(home, "Test", enabled, false, home).is_err());
+        }
         assert_eq!(fs::read(&installed).unwrap(), b"user file");
+        // Asked for explicitly: update puts the bundled JAR there, remove deletes it.
+        change(home, "Test", true, true, home).unwrap();
+        assert!(check().verified && check().installed);
+        fs::write(&installed, "user file").unwrap();
+        change(home, "Test", false, true, home).unwrap();
+        assert!(!installed.exists());
+        fs::write(&installed, "user file").unwrap();
         fs::rename(game.join("mods"), game.join("backup")).unwrap();
         std::os::unix::fs::symlink(home, game.join("mods")).unwrap();
-        assert!(change(home, "Test", false, home).is_err());
+        assert!(change(home, "Test", false, true, home).is_err());
+        assert_eq!(fs::read(home.join(JAR)).unwrap(), b"mod");
+        fs::rename(game.join("mods"), game.join("link")).unwrap();
+        fs::rename(game.join("backup"), game.join("mods")).unwrap();
         fs::write(home.join(JAR), "changed").unwrap();
         assert!(check().warning.unwrap().contains("Bundled SandboxCheck"));
+        // A damaged bundle never replaces anything.
+        assert!(change(home, "Test", true, true, home).is_err());
+        assert_eq!(fs::read(&installed).unwrap(), b"user file");
         fs::write(&app, "changed").unwrap();
         assert!(check().warning.unwrap().contains("App SHA-256 mismatch"));
     }

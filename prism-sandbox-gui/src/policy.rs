@@ -32,6 +32,27 @@ pub const GRANTS: &[(&str, &str, &str)] = &[
     ("host_cgroup", "Host cgroups", "Exposes host control group information."),
 ];
 
+/// Folders many mods expect: name, key in user-dirs.dirs, and why to share it.
+/// Each becomes an ordinary mount, so the wrapper needs no change for a new one.
+pub const COMMON: &[(&str, &str, &str)] =
+    &[("Downloads", "XDG_DOWNLOAD_DIR", "Some mods look here for files you download by hand.")];
+
+/// Where the desktop keeps a `COMMON` folder.
+pub fn common_path(home: &Path, config_home: &Path, name: &str, key: &str) -> String {
+    let dirs = fs::read_to_string(config_home.join("user-dirs.dirs")).unwrap_or_default();
+    dirs.lines()
+        .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix("=\"")?.strip_suffix('"'))
+        .map(|value| match value.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => value.into(),
+        })
+        // The home folder itself means the desktop has no such folder.
+        .filter(|path| path.is_absolute() && path != home)
+        .map_or_else(|| home.join(name), |path| path.components().collect())
+        .display()
+        .to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
@@ -188,5 +209,28 @@ impl App {
         Self::save(&self.config_path.with_file_name("profiles.json"), &profiles).map_err(|e| e.to_string())?;
         self.profiles = profiles;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_follow_the_desktop_setting_unless_it_is_the_home_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = Path::new("/home/user");
+        let path = || common_path(home, root.path(), "Downloads", "XDG_DOWNLOAD_DIR");
+        assert_eq!(path(), "/home/user/Downloads");
+        for (value, expected) in [
+            ("$HOME/İndirilenler", "/home/user/İndirilenler"),
+            ("/data/get/", "/data/get"),
+            ("$HOME/", "/home/user/Downloads"),
+            ("relative", "/home/user/Downloads"),
+        ] {
+            let dirs = format!("# XDG_DOWNLOAD_DIR=\"/no\"\nXDG_DOWNLOAD_DIR=\"{value}\"\n");
+            fs::write(root.path().join("user-dirs.dirs"), dirs).unwrap();
+            assert_eq!(path(), expected);
+        }
     }
 }
