@@ -444,6 +444,15 @@ class InstallLoaderTest(FakePrism):
                 self.assert_refused('not the official file')
         self.assertEqual(self.installs, [])
 
+    def test_a_fake_installer_never_leads_to_the_workaround(self):
+        # The workaround runs the installer without the sandbox.
+        self.profile['processors'] = []
+        with zipfile.ZipFile(self.installer, 'w') as archive:
+            archive.writestr('install_profile.json', json.dumps(self.profile))
+        self.assert_refused('not the official file')
+        self.installer.write_bytes(b'not a zip')
+        self.assert_refused('not the official file')
+
     def test_malformed_versions_are_not_used_in_a_path(self):
         # A path built from this version would reach a valid metadata file.
         reachable = f'../net.neoforged/{self.VERSION}'

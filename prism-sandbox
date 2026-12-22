@@ -393,8 +393,19 @@ def coordinate_part(value):
 
 
 def artifact_path(coordinate):
+    coordinate, _, extension = coordinate.partition('@')
     group, name, version, *classifier = map(coordinate_part, coordinate.split(':'))
-    return Path(*group.split('.'), name, version, '-'.join((name, version, *classifier)) + '.jar')
+    return Path(*group.split('.'), name, version,
+                f'{"-".join((name, version, *classifier))}.{coordinate_part(extension or "jar")}')
+
+
+def require_official(path, expected):
+    # A pack can make Prism download its own file to any path in libraries/.
+    # Prism's meta/ holds the official checksums and no pack content.
+    with open(path, 'rb') as stream:
+        if hashlib.file_digest(stream, 'sha1').hexdigest() != expected:
+            raise SystemExit(f'{path} is not the official file, so the game was not started. '
+                             'Delete it and launch again: Prism downloads it again.')
 
 
 def mod_loader(instance):
@@ -418,6 +429,7 @@ def install_loader(prism, instance, java):
         return
     uid, version = found
     libraries = prism / 'libraries'
+    sums = {}
     try:
         meta = json.loads((prism / 'meta' / uid / f'{coordinate_part(version)}.json').read_bytes())
         if meta['mainClass'] != FORGE_WRAPPER:
@@ -443,6 +455,11 @@ def install_loader(prism, instance, java):
         sums[minecraft['name']] = minecraft['downloads']['artifact']['sha1']
         inputs = {name: (libraries / artifact_path(name), sums[name]) for name in (installer, tool, minecraft['name'])}
     except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration, zipfile.BadZipFile) as error:
+        # Never suggest a launch without the sandbox while a changed loader file waits for it.
+        for coordinate, expected in sums.items():
+            path = libraries / artifact_path(coordinate)
+            if path.is_file():
+                require_official(path, expected)
         name = LOADERS[uid]
         print(f'Cannot prepare {name} {version!r} in the sandbox ({error!r}). If this is its first launch, the game '
               f'will fail to start. To install it, create an empty instance with the same Minecraft and {name} '
@@ -453,13 +470,8 @@ def install_loader(prism, instance, java):
     print(f'First launch of NeoForge {version}: running its installer in a separate sandbox. This takes a moment.',
           file=sys.stderr)
     try:
-        # A pack can make Prism download its own file to any path in libraries/.
-        # Prism's meta/ holds the official checksums and no pack content.
         for path, expected in inputs.values():
-            with open(path, 'rb') as stream:
-                if hashlib.file_digest(stream, 'sha1').hexdigest() != expected:
-                    raise SystemExit(f'{path} is not the official file, so the game was not started. '
-                                     'Delete it and launch again: Prism downloads it again.')
+            require_official(path, expected)
         with tempfile.TemporaryDirectory(dir='/tmp', prefix='prism-install-') as folder:
             upper, work, patches = (Path(folder, name) for name in ('upper', 'work', 'client.lzma'))
             upper.mkdir()
