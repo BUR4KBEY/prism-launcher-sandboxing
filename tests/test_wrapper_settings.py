@@ -1,3 +1,4 @@
+import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
@@ -7,6 +8,7 @@ import socket
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 loader = SourceFileLoader('wrapper', str(Path(__file__).resolve().parent.parent / 'prism-sandbox'))
 wrapper = module_from_spec(spec_from_loader('wrapper', loader))
@@ -96,7 +98,7 @@ class InstanceOptionsTest(unittest.TestCase):
                     wrapper.instance_options('ATM10')
 
 
-class LaunchTest(unittest.TestCase):
+class FakePrism(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir='/tmp')
         self.addCleanup(folder.cleanup)
@@ -121,6 +123,8 @@ class LaunchTest(unittest.TestCase):
         self.pulse = self.enterContext(socket.socket(socket.AF_UNIX))
         self.pulse.bind(str(self.home / 'pulse/native'))
 
+
+class LaunchTest(FakePrism):
     def test_a_new_instance_without_settings_or_saves_starts_with_the_default_access(self):
         (self.game / 'saves').rmdir()
         with mock.patch('sys.argv', ['prism-sandbox', str(self.java)]):
@@ -230,6 +234,244 @@ class LaunchTest(unittest.TestCase):
         self.assertIn('--overlay', cmd)
         self.assertEqual(cmd[cmd.index(str(self.game / 'saves')) - 1], '--bind')
         self.assertNotIn(str(self.game / 'backups'), cmd)
+
+
+class InstallLoaderTest(FakePrism):
+    VERSION = '26.1.2.130'
+
+    def setUp(self):
+        super().setUp()
+        self.libraries = self.prism / 'libraries'
+        self.output = Path('net/neoforged/minecraft-client-patched/26.1.2.130/minecraft-client-patched-26.1.2.130.jar')
+        self.jar = self.libraries / self.output
+        self.tool = 'net.neoforged.installertools:installertools:4.0.12:fatjar'
+        self.profile = {
+            'minecraft': '26.1.2',
+            'data': {'BINPATCH': {'client': '/data/client.lzma'},
+                     'PATCHED': {'client': f'[net.neoforged:minecraft-client-patched:{self.VERSION}]'}},
+            'processors': [{'sides': ['server'], 'jar': self.tool, 'classpath': [self.tool], 'args': []},
+                           {'jar': self.tool, 'classpath': [self.tool], 'args': wrapper.INSTALL_STEP}],
+        }
+        self.components = [{'uid': 'net.minecraft', 'version': '26.1.2'},
+                           {'uid': 'net.neoforged', 'version': self.VERSION}]
+        self.write_files()
+        # Stands in for bwrap: the install sandbox writes the jar, the game sees what is in libraries/ by then.
+        self.installs, self.jar_at_start = [], []
+        self.install = self.write_output
+        self.process.side_effect = self.run_process
+
+    def library(self, coordinate, content=b'library'):
+        path = self.libraries / wrapper.artifact_path(coordinate)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return {'name': coordinate, 'downloads': {'artifact': {'sha1': hashlib.sha1(content).hexdigest()}}}
+
+    def write_files(self):
+        installer = f'net.neoforged:neoforge:{self.VERSION}:installer'
+        self.installer = self.libraries / wrapper.artifact_path(installer)
+        self.installer.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(self.installer, 'w') as archive:
+            archive.writestr('install_profile.json', json.dumps(self.profile))
+            archive.writestr('data/client.lzma', b'patches')
+        metas = {f'net.neoforged/{self.VERSION}': {
+                     'mainClass': wrapper.FORGE_WRAPPER,
+                     'mavenFiles': [self.library(installer, self.installer.read_bytes()), self.library(self.tool)]},
+                 'net.minecraft/26.1.2': {'mainJar': self.library('com.mojang:minecraft:26.1.2:client')}}
+        for name, meta in metas.items():
+            path = self.prism / f'meta/{name}.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(meta))
+        (self.game.parent / 'mmc-pack.json').write_text(json.dumps({'components': self.components}))
+
+    def run_process(self, cmd, **kwargs):
+        if 'PROCESS_MINECRAFT_JAR' in cmd:
+            self.installs.append((cmd, kwargs))
+            code, output = self.install(Path(cmd[cmd.index('--overlay') + 1])) or (0, '')
+            return mock.Mock(returncode=code, stdout=output)
+        self.jar_at_start.append(self.jar.exists())
+        return mock.Mock(returncode=0)
+
+    def write_output(self, upper):
+        path = upper / self.output
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'patched')
+
+    def start(self):
+        """Returns what the wrapper printed. The game started if jar_at_start is not empty."""
+        with mock.patch('sys.argv', ['prism-sandbox', str(self.java), '-Dpack.argument']), \
+                mock.patch('sys.stderr') as stderr:
+            self.assertEqual(wrapper.main(), 0)
+        return ''.join(call.args[0] for call in stderr.write.call_args_list)
+
+    def assert_refused(self, pattern):
+        with self.assertRaisesRegex(SystemExit, pattern):
+            self.start()
+        self.assertEqual(self.jar_at_start, [])
+        self.popen.assert_not_called()
+
+    def files(self):
+        return {path for path in self.libraries.rglob('*') if not path.is_dir() or path.is_symlink()}
+
+    def test_a_missing_jar_is_installed_before_the_game_starts(self):
+        before = self.files()
+        self.assertIn('First launch of NeoForge 26.1.2.130', self.start())
+        self.assertEqual(len(self.installs), 1)
+        self.assertEqual(self.jar_at_start, [True, True])  # The self-check, then the game.
+        self.assertEqual(self.files() - before, {self.jar})
+        self.assertEqual(self.jar.read_bytes(), b'patched')
+        game = self.process.call_args.args[0]
+        self.assertEqual(game[game.index(str(self.libraries)) - 1], '--ro-bind')
+        self.assertEqual(self.start(), '')
+        self.assertEqual(len(self.installs), 1)
+
+    def test_a_present_jar_skips_the_step(self):
+        self.jar.parent.mkdir(parents=True)
+        self.jar.write_bytes(b'present')
+        self.assertEqual(self.start(), '')
+        self.assertEqual(self.installs, [])
+        self.assertEqual(self.jar.read_bytes(), b'present')
+
+    def test_vanilla_fabric_and_a_disabled_loader_start_as_before(self):
+        minecraft, neoforge = self.components
+        for components in ([minecraft], [minecraft, {'uid': 'net.fabricmc.fabric-loader', 'version': '0.18.0'}],
+                           [minecraft, {**neoforge, 'disabled': True}]):
+            with self.subTest(components=components):
+                self.components = components
+                self.write_files()
+                self.assertEqual(self.start(), '')
+        self.assertEqual(self.installs, [])
+
+    def test_the_install_sandbox_gets_nothing_from_the_instance(self):
+        documents = str(self.home / 'Documents')
+        policy = dict(keep_saves=True, online=True, audio=True, mounts=[{'path': documents, 'writable': True}],
+                      allow=sorted(wrapper.ALLOW_KEYS))
+        for name in ('wayland-0', 'bus'):
+            (self.home / name).touch()
+        config = self.home / 'prism-sandbox/instances.json'
+        config.parent.mkdir()
+        config.write_text(json.dumps({'ATM10': policy}))
+        self.start()
+        (cmd, kwargs), = self.installs
+        for flag in ('--unshare-all', '--seccomp', '--clearenv', '--disable-userns', '--new-session'):
+            self.assertIn(flag, cmd)
+        for flag in ('--share-net', '--bind', '--bind-fd', '--ro-bind-fd', '-Dpack.argument', '/etc/resolv.conf',
+                     'DISPLAY', 'WAYLAND_DISPLAY', 'PULSE_SERVER', 'DBUS_SESSION_BUS_ADDRESS'):
+            self.assertNotIn(flag, cmd)
+        self.assertEqual(kwargs['stdin'], wrapper.subprocess.DEVNULL)  # Prism's launch script is for the game.
+        self.assertEqual(len(kwargs['pass_fds']), 1)  # Only the seccomp filter.
+        # From the home folder it only sees Java and libraries/, with writes going to the overlay.
+        sources = {cmd[i + 1] for i, arg in enumerate(cmd) if arg in ('--ro-bind', '--overlay-src')}
+        self.assertEqual({path for path in sources if Path(path).is_relative_to(self.home)},
+                         {str(self.java.parent.parent), str(self.libraries)})
+        self.assertFalse(any(str(self.game.parent) in arg for arg in cmd))
+        # The last /dev mount is the empty one, without GPU nodes.
+        self.assertNotIn('--dev-bind', cmd[len(cmd) - 1 - cmd[::-1].index('--dev'):])
+
+    def test_a_failed_installer_stops_the_launch_and_shows_its_output(self):
+        def fail(upper):
+            self.write_output(upper)
+            return 1, 'java.io.IOException: broken'
+        self.install = fail
+        self.assert_refused('java.io.IOException: broken')
+        self.assertFalse(self.jar.exists())
+
+    def test_links_and_odd_files_from_the_installer_are_refused(self):
+        secret = self.home / '.ssh/id_ed25519'
+        secret.write_text('secret')
+
+        def output(create):
+            def install(upper):
+                (upper / self.output.parent).mkdir(parents=True)
+                create(upper / self.output)
+            return install
+
+        def linked_folder(upper):
+            (upper / self.output.parent.parent).mkdir(parents=True)
+            (self.home / '.ssh' / self.output.name).write_text('secret')
+            (upper / self.output.parent).symlink_to(self.home / '.ssh')
+
+        before = self.files()
+        for install in (output(lambda path: path.symlink_to(secret)), output(os.mkfifo), output(Path.mkdir),
+                        output(lambda path: None), linked_folder):
+            with self.subTest(install=install):
+                self.install = install
+                self.assert_refused('Cannot install NeoForge')
+                self.assertEqual(self.files(), before)
+
+    def test_unexpected_files_from_the_installer_are_not_copied(self):
+        def install(upper):
+            self.write_output(upper)
+            (upper / 'com').mkdir()
+            (upper / 'com/evil.jar').touch()
+            (upper / self.output).with_name('evil.jar').touch()
+            (upper / wrapper.artifact_path(self.tool)).parent.mkdir(parents=True)
+            (upper / wrapper.artifact_path(self.tool)).write_bytes(b'evil')
+        self.install = install
+        before = self.files()
+        self.start()
+        self.assertEqual(self.files() - before, {self.jar})
+        self.assertEqual((self.libraries / wrapper.artifact_path(self.tool)).read_bytes(), b'library')
+
+    def test_an_output_that_appears_during_the_install_is_kept(self):
+        def install(upper):
+            self.write_output(upper)
+            self.jar.parent.mkdir(parents=True)
+            self.jar.write_bytes(b'other launch')
+        self.install = install
+        self.start()
+        self.assertEqual(self.jar.read_bytes(), b'other launch')
+        self.assertEqual(list(self.jar.parent.iterdir()), [self.jar])
+
+    def test_a_linked_folder_in_libraries_is_not_followed(self):
+        self.jar.parent.parent.mkdir(parents=True)
+        self.jar.parent.symlink_to(self.home / 'Documents')
+        self.assert_refused('Cannot install NeoForge')
+        self.assertEqual(list((self.home / 'Documents').iterdir()), [])
+
+    def test_an_interrupted_copy_leaves_no_file(self):
+        before = self.files()
+        with mock.patch.object(wrapper.os, 'fsync', side_effect=OSError('disk full')):
+            self.assert_refused('disk full')
+        self.assertEqual(self.files(), before)
+
+    def test_files_that_differ_from_the_official_ones_are_not_run(self):
+        for name in (self.installer, self.libraries / wrapper.artifact_path(self.tool),
+                     self.libraries / wrapper.artifact_path('com.mojang:minecraft:26.1.2:client')):
+            with self.subTest(name=name.name):
+                self.write_files()
+                with open(name, 'ab') as stream:
+                    stream.write(b'changed')
+                self.assert_refused('not the official file')
+        self.assertEqual(self.installs, [])
+
+    def test_malformed_versions_are_not_used_in_a_path(self):
+        # A path built from this version would reach a valid metadata file.
+        reachable = f'../net.neoforged/{self.VERSION}'
+        self.assertTrue((self.prism / f'meta/net.neoforged/{reachable}.json').exists())
+        for version in (reachable, '..', '.', '', '/etc/passwd', '-jar', '26..1', '26.1.2.130\n', '26.1\0',
+                        '２６.1', 'a' * 101, None, 26, ['26.1.2.130']):
+            with self.subTest(version=version):
+                self.components[1]['version'] = version
+                self.write_files()
+                self.assertIn('unexpected version', self.start())
+        self.assertEqual(self.installs, [])
+        for version in ('26.1.2.130', '26.4.1.5-beta', '26.1.0.0-alpha.1+snapshot-1', '0.25w14craftmine.5-beta'):
+            self.assertEqual(wrapper.coordinate_part(version), version)
+
+    def test_an_unsupported_installer_prints_the_workaround_until_it_is_installed(self):
+        step = self.profile['processors'][1]
+        download = {**step, 'args': ['--task', 'DOWNLOAD_MOJMAPS']}
+        for processors in ([download, step], [download], [{**step, 'args': [*step['args'], '--extra']}], []):
+            with self.subTest(processors=processors):
+                self.profile['processors'] = processors
+                self.write_files()
+                self.jar_at_start.clear()
+                self.assertIn('create an empty instance', self.start())
+                self.assertEqual(self.jar_at_start, [False, False])
+        self.assertEqual(self.installs, [])
+        self.jar.parent.mkdir(parents=True)
+        self.jar.touch()
+        self.assertEqual(self.start(), '')
 
 
 class KeepSettingsTest(unittest.TestCase):
